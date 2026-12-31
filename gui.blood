@@ -1,0 +1,1023 @@
+namespace blood_edit
+
+/// User actions dispatched inside the native macOS Blood Edit GUI.
+pub enum GuiMsg {
+    Noop
+    ToggleSidebar
+    SetSidebarTab { tab: SidebarTab }
+    SetViewMode { mode: ViewMode }
+    NewTab
+    SelectTab { idx: u64 }
+    CloseTab { idx: u64 }
+    OpenDialog
+    SaveAction
+    SaveAsDialog
+    RefreshFiles
+    OpenPath { path: str }
+    JumpLine { line: u64 }
+    ToggleTheme
+    ToggleFind
+    SetFindQuery { text: str }
+    SetReplaceText { text: str }
+    FindNext
+    FindPrev
+    ReplaceAll
+    ToggleLineNumbers
+    ToggleSyntax
+    Undo
+    Redo
+    DuplicateLine
+    ToggleBookmark
+    TrimWhitespace
+    EditorText { text: str }
+    EditorKey { key: ui.KeyIn, mods: ui.Mods }
+    EditorClick { x: f32, y: f32, mods: ui.Mods }
+    EditorWheel { dy: f32 }
+    PreviewJump { line: u64 }
+    Quit
+}
+
+fn font_ui(size: f32, face: u8) -> ui.Font {
+    ui.Font { face, size_pt: size, explicit_face: true }
+}
+
+fn font_mono(size: f32) -> ui.Font {
+    ui.Font { face: ui.FACE_MONO, size_pt: size, explicit_face: true }
+}
+
+fn toolbar_btn_style(p: GuiPalette, active: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(if active { p.fg_accent } else { p.bg_button }),
+        hover_bg: .Some(if active { p.fg_accent } else { p.bg_button_hover }),
+        color: .Some(if active { p.bg_window } else { p.fg_text }),
+        border_w: 1.0,
+        border: .Some(if active { p.fg_accent } else { p.border }),
+        radius: 6.0,
+        pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0, specified: true },
+        font: font_ui(12.0, ui.FACE_MEDIUM),
+    }
+}
+
+fn sidebar_item_style(p: GuiPalette, active: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(if active { p.bg_tab_active } else { p.bg_sidebar }),
+        hover_bg: .Some(p.bg_button_hover),
+        color: .Some(if active { p.fg_accent } else { p.fg_text }),
+        radius: 5.0,
+        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true },
+        font: font_ui(12.0, if active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }),
+    }
+}
+
+fn editor_char_width() -> f32 { 7.8 }
+fn editor_line_height() -> f32 { 20.0 }
+fn editor_gutter_px(ed: Editor) -> f32 {
+    if ed.show_line_numbers { 56.0 } else { 12.0 }
+}
+
+fn gui_editor_click_pos(ed: Editor, x: f32, y: f32) -> Pos {
+    let count = ed.buf.line_count()
+    if count == 0 { return Pos.zero() }
+    let row = if y <= 0.0 { 0u64 } else { (y / editor_line_height()).to_u64() }
+    let line = std.num.min(ed.scroll_y + row, count - 1)
+    let gx = editor_gutter_px(ed)
+    let rel_x = if x > gx { x - gx } else { 0.0 }
+    let vis_col = (rel_x / editor_char_width()).to_u64()
+    let raw = ed.buf.line_at(line)
+    let start = raw.floor_char_boundary(std.num.min(ed.scroll_x, raw.len()))
+    let cur = start
+    let steps: u64 = 0
+    loop {
+        if steps >= vis_col || cur >= raw.len() { break }
+        cur = next_char_col(raw, cur)
+        steps = steps + 1
+    }
+    Pos { line, col: cur }
+}
+
+fn map_editor_input(move ev: ui.InputEvent) -> ui.Reply<GuiMsg> {
+    match ev.kind {
+        .Down { button, .. } => {
+            if button is .Left {
+                .Send(GuiMsg.EditorClick { x: ev.x, y: ev.y, mods: ev.mods })
+            } else {
+                .Pass
+            }
+        }
+        .Wheel { dy, .. } => {
+            .Send(GuiMsg.EditorWheel { dy })
+        }
+        .Text { text } => {
+            if text.is_empty() {
+                .Pass
+            } else {
+                .Send(GuiMsg.EditorText { text: text.clone() })
+            }
+        }
+        .Key { key, .. } => {
+            .Send(GuiMsg.EditorKey { key, mods: ev.mods })
+        }
+        _ => .Pass,
+    }
+}
+
+fn draw_toolbar(s: WorkspaceState, p: GuiPalette, mut v: ui.View<GuiMsg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.bg_toolbar),
+        border_w: 0.0,
+        pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true },
+    })
+    v.row("toolbar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
+        // Left: sidebar toggle + document title
+        v.row("tb_left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            let sb_st = v.style(toolbar_btn_style(p, s.sidebar_open))
+            v.button_styled("tb_sidebar", if s.sidebar_open { "Sidebar" } else { "Show Sidebar" }, sb_st, GuiMsg.ToggleSidebar)
+
+            let title = s.active_tab_title()
+            let dirty = if !s.tabs.is_empty() && s.tabs[std.num.min(s.active_idx, s.tabs.len() - 1)].ed.dirty { " •" } else { "" }
+            let brand_st = v.style(ui.Style { color: .Some(p.fg_accent), font: font_ui(13.0, ui.FACE_BOLD) })
+            let title_st = v.style(ui.Style { color: .Some(p.fg_text), font: font_ui(13.0, ui.FACE_SEMIBOLD) })
+            let dirty_st = v.style(ui.Style { color: .Some(p.fg_dirty), font: font_ui(13.0, ui.FACE_BOLD) })
+            v.text("tb_brand", "Blood Edit", brand_st)
+            v.text("tb_title", "$title", title_st)
+            if !dirty.is_empty() {
+                v.text("tb_dirty", dirty, dirty_st)
+            }
+        }
+
+        // Center: mode switcher (Source | Split | Preview)
+        let mode_wrap_st = v.style(ui.Style {
+            bg: .Some(p.bg_window),
+            border_w: 1.0,
+            border: .Some(p.border),
+            radius: 7.0,
+            pad: ui.Insets { left: 3.0, top: 3.0, right: 3.0, bottom: 3.0, specified: true },
+        })
+        v.row("tb_modes", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center, style: mode_wrap_st }) { mut v =>
+            let s_st = v.style(toolbar_btn_style(p, s.view_mode is .Source))
+            let sp_st = v.style(toolbar_btn_style(p, s.view_mode is .Split))
+            let pr_st = v.style(toolbar_btn_style(p, s.view_mode is .Preview))
+            v.button_styled("mode_src", "Source", s_st, GuiMsg.SetViewMode { mode: .Source })
+            v.button_styled("mode_split", "Split", sp_st, GuiMsg.SetViewMode { mode: .Split })
+            v.button_styled("mode_prev", "Preview", pr_st, GuiMsg.SetViewMode { mode: .Preview })
+        }
+
+        // Right: file + editor actions
+        v.row("tb_right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            let btn_st = v.style(toolbar_btn_style(p, false))
+            let find_st = v.style(toolbar_btn_style(p, s.show_find))
+            v.button_styled("tb_new", "New", btn_st, GuiMsg.NewTab)
+            v.button_styled("tb_open", "Open", btn_st, GuiMsg.OpenDialog)
+            v.button_styled("tb_save", "Save", btn_st, GuiMsg.SaveAction)
+            v.button_styled("tb_find", "Find", find_st, GuiMsg.ToggleFind)
+            v.button_styled("tb_theme", if s.dark_theme { "Light" } else { "Dark" }, btn_st, GuiMsg.ToggleTheme)
+        }
+    }
+    let sep_st = v.style(ui.Style { bg: .Some(p.border) })
+    v.rect("tb_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+}
+
+fn draw_tab_bar(s: WorkspaceState, p: GuiPalette, mut v: ui.View<GuiMsg>) {
+    let tab_bar_st = v.style(ui.Style {
+        bg: .Some(p.bg_tab_bar),
+        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 0.0, specified: true },
+    })
+    v.row("tabs", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, style: tab_bar_st }) { mut v =>
+        for i in 0..s.tabs.len() {
+            let is_active = i == s.active_idx
+            let t = s.tabs[i].title()
+            let label = if s.tabs[i].ed.dirty { "$t •" } else { t }
+            let pill_st = v.style(ui.Style {
+                bg: .Some(if is_active { p.bg_tab_active } else { p.bg_tab_bar }),
+                hover_bg: .Some(p.bg_button_hover),
+                border_w: if is_active { 1.0 } else { 0.0 },
+                border: .Some(p.border),
+                radius: 6.0,
+                pad: ui.Insets { left: 6.0, top: 3.0, right: 6.0, bottom: 3.0, specified: true },
+            })
+            let txt_st = v.style(ui.Style {
+                color: .Some(if is_active { p.fg_text } else { p.fg_muted }),
+                font: font_ui(12.0, if is_active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }),
+                pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 2.0, specified: true },
+            })
+            let x_st = v.style(ui.Style {
+                color: .Some(p.fg_muted),
+                hover_color: .Some(p.fg_dirty),
+                font: font_ui(12.0, ui.FACE_REGULAR),
+                pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 2.0, specified: true },
+            })
+            v.row("tab_$i", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: pill_st }) { mut v =>
+                v.button_styled("tab_pick_$i", label, txt_st, GuiMsg.SelectTab { idx: i })
+                v.button_styled("tab_close_$i", "×", x_st, GuiMsg.CloseTab { idx: i })
+            }
+        }
+        let add_st = v.style(ui.Style {
+            bg: .Some(p.bg_tab_bar),
+            hover_bg: .Some(p.bg_button_hover),
+            color: .Some(p.fg_muted),
+            radius: 5.0,
+            pad: ui.Insets { left: 8.0, top: 3.0, right: 8.0, bottom: 3.0, specified: true },
+            font: font_ui(13.0, ui.FACE_MEDIUM),
+        })
+        v.button_styled("tab_add", "+", add_st, GuiMsg.NewTab)
+    }
+}
+
+fn draw_find_bar(s: WorkspaceState, p: GuiPalette, mut v: ui.View<GuiMsg>) {
+    if !s.show_find { return }
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.bg_toolbar),
+        border_w: 1.0,
+        border: .Some(p.border),
+        pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true },
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(p.bg_window),
+        color: .Some(p.fg_text),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 5.0,
+        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true },
+        font: font_mono(12.0),
+    })
+    let btn_st = v.style(toolbar_btn_style(p, false))
+    let count_str = if s.tabs.is_empty() {
+        "0 matches"
+    } else {
+        let ed = s.tabs[std.num.min(s.active_idx, s.tabs.len() - 1)].ed
+        let total = ed.matches.len()
+        if total == 0 { "0 matches" } else { "$total match(es)" }
+    }
+    let muted_st = v.style(ui.Style { color: .Some(p.fg_muted), font: font_ui(11.5, ui.FACE_REGULAR) })
+    v.row("find_bar", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: bar_st }) { mut v =>
+        v.text("find_lbl", "Find", muted_st)
+        v.field("find_input", "Find query", s.find_query, ui.FieldSpec { w: .Fixed { pt: 190.0 }, h: .Fixed { pt: 28.0 }, style: field_st }) { move next =>
+            GuiMsg.SetFindQuery { text: next }
+        }
+        v.button_styled("find_prev", "Prev", btn_st, GuiMsg.FindPrev)
+        v.button_styled("find_next", "Next", btn_st, GuiMsg.FindNext)
+        v.text("find_count", count_str, muted_st)
+        v.text("rep_lbl", "Replace", muted_st)
+        v.field("rep_input", "Replace text", s.replace_text, ui.FieldSpec { w: .Fixed { pt: 160.0 }, h: .Fixed { pt: 28.0 }, style: field_st }) { move next =>
+            GuiMsg.SetReplaceText { text: next }
+        }
+        v.button_styled("rep_all", "Replace All", btn_st, GuiMsg.ReplaceAll)
+        v.button_styled("find_close", "×", btn_st, GuiMsg.ToggleFind)
+    }
+}
+
+fn draw_sidebar(s: WorkspaceState, p: GuiPalette, mut v: ui.View<GuiMsg>) {
+    if !s.sidebar_open { return }
+    let sb_st = v.style(ui.Style {
+        bg: .Some(p.bg_sidebar),
+        border_w: 1.0,
+        border: .Some(p.border),
+        pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 8.0, specified: true },
+    })
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 230.0 }, h: .Fill, gap: 8.0, style: sb_st }) { mut v =>
+        v.row("sb_tabs", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            let f_st = v.style(toolbar_btn_style(p, s.sidebar_tab is .Files))
+            let o_st = v.style(toolbar_btn_style(p, s.sidebar_tab is .Outline))
+            let r_st = v.style(toolbar_btn_style(p, false))
+            v.button_styled("sb_files", "Files", f_st, GuiMsg.SetSidebarTab { tab: .Files })
+            v.button_styled("sb_outline", "Outline", o_st, GuiMsg.SetSidebarTab { tab: .Outline })
+            if s.sidebar_tab is .Files {
+                v.button_styled("sb_refresh", "↻", r_st, GuiMsg.RefreshFiles)
+            }
+        }
+
+        v.scroll("sb_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+            if s.sidebar_tab is .Files {
+                let cwd_st = v.style(ui.Style {
+                    color: .Some(p.fg_muted),
+                    font: font_mono(10.5),
+                    pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 4.0, specified: true },
+                })
+                v.text("sb_cwd", s.cwd, cwd_st)
+                if s.files.is_empty() {
+                    let empty_st = v.style(ui.Style { color: .Some(p.fg_muted), font: font_ui(12.0, ui.FACE_REGULAR) })
+                    v.text("sb_empty", "No files listed.", empty_st)
+                } else {
+                    let item_st = v.style(sidebar_item_style(p, false))
+                    let dir_st = v.style(ui.Style {
+                        bg: .Some(p.bg_sidebar),
+                        color: .Some(p.fg_muted),
+                        pad: ui.Insets { left: 8.0, top: 3.0, right: 8.0, bottom: 3.0, specified: true },
+                        font: font_ui(12.0, ui.FACE_MEDIUM),
+                    })
+                    for i in 0..s.files.len() {
+                        let f = s.files[i]
+                        if f.is_dir {
+                            v.text("sb_dir_$i", "▸ ${f.name}/", dir_st)
+                        } else {
+                            let is_cur = if !s.tabs.is_empty() {
+                                if s.tabs[std.num.min(s.active_idx, s.tabs.len() - 1)].ed.path is .Some(ap) {
+                                    ap == f.path
+                                } else { false }
+                            } else { false }
+                            let st = if is_cur { v.style(sidebar_item_style(p, true)) } else { item_st }
+                            v.button_styled("sb_file_$i", f.name.clone(), st, GuiMsg.OpenPath { path: f.path.clone() })
+                        }
+                    }
+                }
+            } else {
+                // Outline view extracted from active Markdown buffer
+                if s.tabs.is_empty() { return }
+                let ed = s.tabs[std.num.min(s.active_idx, s.tabs.len() - 1)].ed
+                let items = extract_outline(ed.buf.lines.view_of())
+                if items.is_empty() {
+                    let empty_st = v.style(ui.Style { color: .Some(p.fg_muted), font: font_ui(12.0, ui.FACE_REGULAR) })
+                    v.text("sb_no_headings", "No headings found.\nUse # Heading in Markdown.", empty_st)
+                } else {
+                    for i in 0..items.len() {
+                        let it = items[i]
+                        let indent = (it.level.to_u64() - 1).to_f32() * 12.0
+                        let h_st = v.style(ui.Style {
+                            bg: .Some(p.bg_sidebar),
+                            hover_bg: .Some(p.bg_button_hover),
+                            color: .Some(if it.level == 1u8 { p.fg_accent } else { p.fg_text }),
+                            radius: 5.0,
+                            pad: ui.Insets { left: 8.0 + indent, top: 4.0, right: 6.0, bottom: 4.0, specified: true },
+                            font: font_ui(if it.level == 1u8 { 12.5 } else { 11.5 }, if it.level <= 2u8 { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }),
+                        })
+                        v.button_styled("sb_h_$i", it.title.clone(), h_st, GuiMsg.JumpLine { line: it.line })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_code_spans(p: GuiPalette, line: str, key_prefix: str, font_sz: f32, mut v: ui.View<GuiMsg>) {
+    let spans = highlight_line(line)
+    if spans.is_empty() {
+        let st = v.style(ui.Style { color: .Some(p.fg_text), font: font_mono(font_sz) })
+        v.text("${key_prefix}_e", " ", st)
+        return
+    }
+    for j in 0..spans.len() {
+        let sp = spans[j]
+        let st = v.style(ui.Style {
+            color: .Some(gui_token_color(p, sp.kind)),
+            font: font_mono(font_sz),
+        })
+        v.text("${key_prefix}_$j", sp.text.clone(), st)
+    }
+}
+
+fn draw_source_pane(s: WorkspaceState, p: GuiPalette, mut v: ui.View<GuiMsg>) {
+    if s.tabs.is_empty() { return }
+    let ed = s.tabs[std.num.min(s.active_idx, s.tabs.len() - 1)].ed
+    let pane_st = v.style(ui.Style {
+        bg: .Some(p.bg_editor),
+        border_w: 1.0,
+        border: .Some(p.border),
+    })
+
+    // Wrap the editor scroll view in a container with `on_input` so keystrokes, text, clicks & wheel route here.
+    v.col("source_pane", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: pane_st }) { mut v =>
+        // Compact editor action strip
+        let strip_st = v.style(ui.Style {
+            bg: .Some(p.bg_gutter),
+            pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0, specified: true },
+        })
+        let mini_st = v.style(ui.Style {
+            bg: .Some(p.bg_button),
+            hover_bg: .Some(p.bg_button_hover),
+            color: .Some(p.fg_muted),
+            radius: 4.0,
+            pad: ui.Insets { left: 7.0, top: 2.0, right: 7.0, bottom: 2.0, specified: true },
+            font: font_ui(11.0, ui.FACE_MEDIUM),
+        })
+        let badge_st = v.style(ui.Style { color: .Some(p.fg_muted), font: font_mono(11.0) })
+        v.row("ed_strip", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween, style: strip_st }) { mut v =>
+            v.row("ed_strip_l", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                v.button_styled("ed_undo", "Undo", mini_st, GuiMsg.Undo)
+                v.button_styled("ed_redo", "Redo", mini_st, GuiMsg.Redo)
+                v.button_styled("ed_dup", "Dup Line", mini_st, GuiMsg.DuplicateLine)
+                v.button_styled("ed_bm", "Bookmark", mini_st, GuiMsg.ToggleBookmark)
+                v.button_styled("ed_trim", "Trim WS", mini_st, GuiMsg.TrimWhitespace)
+                v.button_styled("ed_ln", if ed.show_line_numbers { "LN: On" } else { "LN: Off" }, mini_st, GuiMsg.ToggleLineNumbers)
+                v.button_styled("ed_hl", if ed.syntax_highlight { "HL: On" } else { "HL: Off" }, mini_st, GuiMsg.ToggleSyntax)
+            }
+            v.text("ed_label", "SOURCE", badge_st)
+        }
+
+        // Scrollable code buffer (capped window around ed.scroll_y for snappy rendering)
+        let total = ed.buf.line_count()
+        let start_line = std.num.min(ed.scroll_y, if total == 0 { 0 } else { total - 1 })
+        let max_visible: u64 = 60
+        let end_line = std.num.min(start_line + max_visible, total)
+
+        v.col("ed_lines", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            let gutter_dim_st = v.style(ui.Style {
+                color: .Some(p.fg_muted),
+                font: font_mono(11.5),
+            })
+            let gutter_act_st = v.style(ui.Style {
+                color: .Some(p.fg_accent),
+                font: font_mono(11.5),
+            })
+            let bm_st = v.style(ui.Style {
+                color: .Some(p.fg_warn),
+                font: font_mono(11.5),
+            })
+            let cursor_st = v.style(ui.Style {
+                bg: .Some(p.bg_cursor),
+                color: .Some(p.fg_cursor),
+                font: font_mono(13.0),
+                radius: 1.0,
+            })
+            let plain_st = v.style(ui.Style {
+                color: .Some(p.fg_text),
+                font: font_mono(13.0),
+            })
+            let active_row_bg = v.style(ui.Style {
+                bg: .Some(p.bg_active_line),
+                pad: ui.Insets { left: 4.0, top: 1.0, right: 8.0, bottom: 1.0, specified: true },
+            })
+            let norm_row_bg = v.style(ui.Style {
+                bg: .Some(p.bg_editor),
+                pad: ui.Insets { left: 4.0, top: 1.0, right: 8.0, bottom: 1.0, specified: true },
+            })
+
+            for ln in start_line..end_line {
+                let raw = ed.buf.line_at(ln)
+                let is_active = ln == ed.cursor.line
+                let row_st = if is_active { active_row_bg } else { norm_row_bg }
+                v.row("ln_$ln", ui.Box { w: .Fill, h: .Fixed { pt: editor_line_height() }, gap: 0.0, align: .Center, style: row_st }) { mut v =>
+                    if ed.show_line_numbers {
+                        let bm = if ed.is_bookmarked(ln) { "●" } else { " " }
+                        let num = pad_left_u64(ln + 1, 3)
+                        v.row("g_$ln", ui.Box { w: .Fixed { pt: 48.0 }, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                            v.text("bm_$ln", bm, bm_st)
+                            v.text("num_$ln", num, if is_active { gutter_act_st } else { gutter_dim_st })
+                        }
+                    }
+
+                    // Line content: split around cursor on active line for crisp caret
+                    if is_active {
+                        let col = raw.floor_char_boundary(std.num.min(ed.cursor.col, raw.len()))
+                        let before = owned_slice(raw, 0, col)
+                        let after = owned_slice(raw, col, raw.len())
+                        if !before.is_empty() {
+                            if ed.syntax_highlight {
+                                draw_code_spans(p, before, "b_$ln", 13.0, mut v)
+                            } else {
+                                v.text("b_$ln", before, plain_st)
+                            }
+                        }
+                        v.text("cur_$ln", " ", cursor_st)
+                        if !after.is_empty() {
+                            if ed.syntax_highlight {
+                                draw_code_spans(p, after, "a_$ln", 13.0, mut v)
+                            } else {
+                                v.text("a_$ln", after, plain_st)
+                            }
+                        }
+                    } else if raw.is_empty() {
+                        v.text("e_$ln", " ", plain_st)
+                    } else if ed.syntax_highlight {
+                        draw_code_spans(p, raw, "s_$ln", 13.0, mut v)
+                    } else {
+                        v.text("s_$ln", raw, plain_st)
+                    }
+                }
+            }
+        }
+        v.on_input(map_editor_input)
+    }
+}
+
+fn draw_preview_pane(s: WorkspaceState, p: GuiPalette, mut v: ui.View<GuiMsg>) {
+    if s.tabs.is_empty() { return }
+    let ed = s.tabs[std.num.min(s.active_idx, s.tabs.len() - 1)].ed
+    let pane_st = v.style(ui.Style {
+        bg: .Some(p.bg_preview),
+        border_w: 1.0,
+        border: .Some(p.border),
+    })
+    let strip_st = v.style(ui.Style {
+        bg: .Some(p.bg_gutter),
+        pad: ui.Insets { left: 14.0, top: 4.0, right: 14.0, bottom: 4.0, specified: true },
+    })
+    let badge_st = v.style(ui.Style { color: .Some(p.fg_muted), font: font_mono(11.0) })
+    let body_st = v.style(ui.Style {
+        pad: ui.Insets { left: 28.0, top: 20.0, right: 28.0, bottom: 32.0, specified: true },
+    })
+
+    v.col("preview_pane", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: pane_st }) { mut v =>
+        v.row("pv_strip", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, style: strip_st }) { mut v =>
+            v.text("pv_hint", "Click a heading in Outline to jump", badge_st)
+            v.text("pv_label", "PREVIEW", badge_st)
+        }
+        v.scroll("pv_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: body_st }) { mut v =>
+            let blocks = parse_markdown(ed.buf.lines.view_of())
+            for i in 0..blocks.len() {
+                let b = blocks[i]
+                match b.kind {
+                    .Blank => {
+                        v.spacer("pv_sp_$i", .Fixed { pt: 1.0 }, .Fixed { pt: 6.0 })
+                    }
+                    .Rule => {
+                        let hr_st = v.style(ui.Style { bg: .Some(p.border) })
+                        v.rect("pv_hr_$i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: hr_st })
+                    }
+                    .Heading { level } => {
+                        let size = match level {
+                            1u8 => 26.0,
+                            2u8 => 20.0,
+                            3u8 => 16.5,
+                            4u8 => 14.5,
+                            _ => 13.5,
+                        }
+                        let col = if level == 1u8 { p.fg_accent } else { p.fg_text }
+                        let h_st = v.style(ui.Style {
+                            color: .Some(col),
+                            font: font_ui(size, ui.FACE_BOLD),
+                            pad: ui.Insets { left: 0.0, top: if level <= 2u8 { 10.0 } else { 4.0 }, right: 0.0, bottom: 2.0, specified: true },
+                        })
+                        v.text("pv_h_$i", strip_inline_md(b.text), h_st)
+                        if level == 1u8 {
+                            let u_st = v.style(ui.Style { bg: .Some(p.border) })
+                            v.rect("pv_hu_$i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: u_st })
+                        }
+                    }
+                    .Paragraph => {
+                        let para_st = v.style(ui.Style {
+                            color: .Some(p.fg_text),
+                            font: font_ui(13.5, ui.FACE_REGULAR),
+                        })
+                        v.text("pv_p_$i", strip_inline_md(b.text), para_st)
+                    }
+                    .BulletItem => {
+                        let dot_st = v.style(ui.Style { color: .Some(p.fg_accent), font: font_ui(14.0, ui.FACE_BOLD) })
+                        let item_st = v.style(ui.Style { color: .Some(p.fg_text), font: font_ui(13.5, ui.FACE_REGULAR) })
+                        v.row("pv_bl_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start }) { mut v =>
+                            v.text("pv_dot_$i", "•", dot_st)
+                            v.text("pv_bt_$i", strip_inline_md(b.text), item_st)
+                        }
+                    }
+                    .NumberedItem { num } => {
+                        let num_st = v.style(ui.Style { color: .Some(p.fg_accent), font: font_ui(13.0, ui.FACE_SEMIBOLD) })
+                        let item_st = v.style(ui.Style { color: .Some(p.fg_text), font: font_ui(13.5, ui.FACE_REGULAR) })
+                        v.row("pv_nl_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start }) { mut v =>
+                            v.text("pv_nm_$i", num, num_st)
+                            v.text("pv_nt_$i", strip_inline_md(b.text), item_st)
+                        }
+                    }
+                    .TaskItem { checked } => {
+                        let mark_st = v.style(ui.Style {
+                            color: .Some(if checked { p.fg_ok } else { p.fg_muted }),
+                            font: font_ui(14.0, ui.FACE_BOLD),
+                        })
+                        let item_st = v.style(ui.Style {
+                            color: .Some(if checked { p.fg_muted } else { p.fg_text }),
+                            font: font_ui(13.5, ui.FACE_REGULAR),
+                        })
+                        v.row("pv_tk_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start }) { mut v =>
+                            v.text("pv_tc_$i", if checked { "☑" } else { "☐" }, mark_st)
+                            v.text("pv_tt_$i", strip_inline_md(b.text), item_st)
+                        }
+                    }
+                    .Blockquote => {
+                        let q_st = v.style(ui.Style {
+                            bg: .Some(p.bg_gutter),
+                            border_w: 1.0,
+                            border: .Some(p.fg_accent),
+                            radius: 5.0,
+                            pad: ui.Insets { left: 14.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true },
+                            color: .Some(p.fg_muted),
+                            font: font_ui(13.0, ui.FACE_REGULAR),
+                        })
+                        v.text("pv_q_$i", strip_inline_md(b.text), q_st)
+                    }
+                    .Callout { kind } => {
+                        let bg = if kind == "WARNING" {
+                            p.bg_callout_warn
+                        } else if kind == "CAUTION" {
+                            p.bg_callout_caution
+                        } else {
+                            p.bg_callout_note
+                        }
+                        let accent = if kind == "WARNING" {
+                            p.fg_warn
+                        } else if kind == "CAUTION" {
+                            p.fg_dirty
+                        } else if kind == "TIP" {
+                            p.fg_ok
+                        } else {
+                            p.fg_accent
+                        }
+                        let c_st = v.style(ui.Style {
+                            bg: .Some(bg),
+                            border_w: 1.0,
+                            border: .Some(accent),
+                            radius: 7.0,
+                            pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0, specified: true },
+                        })
+                        let k_st = v.style(ui.Style { color: .Some(accent), font: font_ui(11.0, ui.FACE_BOLD) })
+                        let m_st = v.style(ui.Style { color: .Some(p.fg_text), font: font_ui(13.0, ui.FACE_REGULAR) })
+                        v.col("pv_co_$i", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: c_st }) { mut v =>
+                            v.text("pv_ck_$i", kind, k_st)
+                            if !b.text.is_empty() {
+                                v.text("pv_cm_$i", strip_inline_md(b.text), m_st)
+                            }
+                        }
+                    }
+                    .CodeBlock { lang } => {
+                        let box_st = v.style(ui.Style {
+                            bg: .Some(p.bg_code),
+                            border_w: 1.0,
+                            border: .Some(p.border),
+                            radius: 7.0,
+                            pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 10.0, specified: true },
+                        })
+                        let lang_st = v.style(ui.Style { color: .Some(p.fg_muted), font: font_mono(10.5) })
+                        v.col("pv_cb_$i", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: box_st }) { mut v =>
+                            if !lang.is_empty() {
+                                v.text("pv_cl_$i", lang, lang_st)
+                            }
+                            let code_lines = split_lines_normalized(b.text)
+                            for k in 0..code_lines.len() {
+                                v.row("pv_cr_${i}_$k", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                                    draw_code_spans(p, code_lines[k], "pv_cs_${i}_$k", 12.5, mut v)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_status_bar(s: WorkspaceState, p: GuiPalette, mut v: ui.View<GuiMsg>) {
+    let st_bg = v.style(ui.Style {
+        bg: .Some(p.bg_status),
+        border_w: 1.0,
+        border: .Some(p.border),
+        pad: ui.Insets { left: 12.0, top: 5.0, right: 12.0, bottom: 5.0, specified: true },
+    })
+    let note_st = v.style(ui.Style {
+        color: .Some(if s.notice_is_error { p.fg_dirty } else { p.fg_ok }),
+        font: font_ui(11.5, ui.FACE_REGULAR),
+    })
+    let info_st = v.style(ui.Style {
+        color: .Some(p.fg_muted),
+        font: font_mono(11.0),
+    })
+    let right = if s.tabs.is_empty() {
+        ""
+    } else {
+        let ed = s.tabs[std.num.min(s.active_idx, s.tabs.len() - 1)].ed
+        let d = ed.buf.stats()
+        let mode_lbl = match s.view_mode {
+            .Source => "Source",
+            .Split => "Split",
+            .Preview => "Preview",
+        }
+        "Ln ${ed.cursor.line + 1}, Col ${ed.cursor.col + 1}  •  ${d.lines} lines  ${d.words} words  ${d.chars} chars  •  $mode_lbl"
+    }
+    v.row("status", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, style: st_bg }) { mut v =>
+        v.text("st_note", s.notice, note_st)
+        v.text("st_info", right, info_st)
+    }
+}
+
+/// Top-level native macOS GUI view builder for `ui.app.run`.
+pub fn gui_draw(s: WorkspaceState, mut v: ui.View<GuiMsg>) {
+    let p = gui_palette(s.dark_theme)
+    let root_st = v.style(ui.Style { bg: .Some(p.bg_window) })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_st }) { mut v =>
+        // Global macOS Command shortcuts
+        v.key(.Char { ch: 110u32 }, ui.Mods { cmd: true }, GuiMsg.NewTab)             // Cmd+N
+        v.key(.Char { ch: 111u32 }, ui.Mods { cmd: true }, GuiMsg.OpenDialog)         // Cmd+O
+        v.key(.Char { ch: 115u32 }, ui.Mods { cmd: true }, GuiMsg.SaveAction)         // Cmd+S
+        v.key(.Char { ch: 115u32 }, ui.Mods { cmd: true, shift: true }, GuiMsg.SaveAsDialog) // Cmd+Shift+S
+        v.key(.Char { ch: 102u32 }, ui.Mods { cmd: true }, GuiMsg.ToggleFind)         // Cmd+F
+        v.key(.Char { ch: 122u32 }, ui.Mods { cmd: true }, GuiMsg.Undo)               // Cmd+Z
+        v.key(.Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true }, GuiMsg.Redo)  // Cmd+Shift+Z
+        v.key(.Char { ch: 100u32 }, ui.Mods { cmd: true }, GuiMsg.DuplicateLine)      // Cmd+D
+        v.key(.Char { ch: 98u32 }, ui.Mods { cmd: true }, GuiMsg.ToggleBookmark)      // Cmd+B
+        v.key(.Char { ch: 92u32 }, ui.Mods { cmd: true }, GuiMsg.ToggleSidebar)       // Cmd+\
+        v.key(.Char { ch: 49u32 }, ui.Mods { cmd: true }, GuiMsg.SetViewMode { mode: .Source })  // Cmd+1
+        v.key(.Char { ch: 50u32 }, ui.Mods { cmd: true }, GuiMsg.SetViewMode { mode: .Split })   // Cmd+2
+        v.key(.Char { ch: 51u32 }, ui.Mods { cmd: true }, GuiMsg.SetViewMode { mode: .Preview }) // Cmd+3
+        v.key(.Char { ch: 113u32 }, ui.Mods { cmd: true }, GuiMsg.Quit)               // Cmd+Q
+
+        draw_toolbar(s, p, mut v)
+        draw_tab_bar(s, p, mut v)
+        draw_find_bar(s, p, mut v)
+
+        v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            draw_sidebar(s, p, mut v)
+            match s.view_mode {
+                .Source => {
+                    draw_source_pane(s, p, mut v)
+                }
+                .Split => {
+                    draw_source_pane(s, p, mut v)
+                    draw_preview_pane(s, p, mut v)
+                }
+                .Preview => {
+                    draw_preview_pane(s, p, mut v)
+                }
+            }
+        }
+
+        draw_status_bar(s, p, mut v)
+    }
+}
+
+fn handle_gui_editor_key(mut ed: Editor, key: ui.KeyIn, mods: ui.Mods) {
+    match key {
+        .Left => {
+            if mods.opt || mods.ctrl { ed.move_word_left(mods.shift) } else { ed.move_left(mods.shift) }
+        }
+        .Right => {
+            if mods.opt || mods.ctrl { ed.move_word_right(mods.shift) } else { ed.move_right(mods.shift) }
+        }
+        .Up => {
+            if mods.opt { ed.move_line_up() } else { ed.move_up(mods.shift) }
+        }
+        .Down => {
+            if mods.opt { ed.move_line_down() } else { ed.move_down(mods.shift) }
+        }
+        .Home => ed.move_home(mods.shift),
+        .End => ed.move_end(mods.shift),
+        .PageUp => ed.page_up(18, mods.shift),
+        .PageDown => ed.page_down(18, mods.shift),
+        .Enter => ed.insert_newline(),
+        .Tab => ed.insert_tab(),
+        .Space => ed.insert(" "),
+        .Backspace => ed.backspace(),
+        .Delete => ed.delete_forward(),
+        .Escape => {
+            ed.clear_selection()
+            ed.set_status("Ready")
+        }
+        .Char { ch } => {
+            if mods.cmd && (ch == 97u32 || ch == 65u32) { // Cmd+A
+                ed.select_all()
+            } else if mods.cmd && (ch == 99u32 || ch == 67u32) { // Cmd+C
+                let _ = ed.copy_selection()
+            } else if mods.cmd && (ch == 120u32 || ch == 88u32) { // Cmd+X
+                let _ = ed.cut()
+            } else if mods.cmd && (ch == 118u32 || ch == 86u32) { // Cmd+V
+                let _ = ed.paste()
+            } else if !mods.cmd && !mods.ctrl && is_printable_scalar(ch) {
+                ed.insert(encode_scalar(ch))
+            }
+        }
+        _ => {}
+    }
+    ed.ensure_cursor_visible(30, 80)
+}
+
+/// Apply a `GuiMsg` to `WorkspaceState` (including native macOS file open/save dialogs).
+pub fn gui_update(
+    mut s: WorkspaceState,
+    move msg: GuiMsg,
+    mut cmds: ui.Cmds<GuiMsg>,
+) needs { std.sys.Fs, ui.desktop.Host } {
+    match move msg {
+        .Noop => {}
+        .ToggleSidebar => {
+            s.sidebar_open = !s.sidebar_open
+        }
+        .SetSidebarTab { tab } => {
+            s.sidebar_tab = tab
+            s.sidebar_open = true
+        }
+        .SetViewMode { mode } => {
+            s.view_mode = mode
+        }
+        .NewTab => {
+            s.new_tab("", .None)
+        }
+        .SelectTab { idx } => {
+            s.select_tab(idx)
+        }
+        .CloseTab { idx } => {
+            s.close_tab(idx)
+        }
+        .OpenDialog => {
+            let picked = try {
+                ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                    title: .Some("Open File"),
+                    directory: .Some(s.cwd.clone()),
+                    allows_multiple: true,
+                })?
+            } catch {
+                _ => {
+                    s.set_notice("Could not open macOS file dialog", true)
+                    return
+                }
+            }
+            if picked is .Some(paths) {
+                for path in paths {
+                    let _ = s.open_path(path)
+                }
+            }
+        }
+        .SaveAction => {
+            if !s.tabs.is_empty() {
+                let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+                if s.tabs[idx].ed.path.is_some() {
+                    let _ = s.save_active()
+                    return
+                }
+            }
+            let dest = try {
+                ui.desktop.save_file(ui.desktop.SaveFileOptions {
+                    title: .Some("Save File"),
+                    directory: .Some(s.cwd.clone()),
+                    default_name: .Some("untitled.md"),
+                })?
+            } catch {
+                _ => {
+                    s.set_notice("Could not open macOS save dialog", true)
+                    return
+                }
+            }
+            if dest is .Some(path) {
+                let _ = s.save_active_to(path)
+            }
+        }
+        .SaveAsDialog => {
+            let default_name = s.active_tab_title()
+            let dest = try {
+                ui.desktop.save_file(ui.desktop.SaveFileOptions {
+                    title: .Some("Save As"),
+                    directory: .Some(s.cwd.clone()),
+                    default_name: .Some(default_name),
+                })?
+            } catch {
+                _ => {
+                    s.set_notice("Could not open macOS save dialog", true)
+                    return
+                }
+            }
+            if dest is .Some(path) {
+                let _ = s.save_active_to(path)
+            }
+        }
+        .RefreshFiles => {
+            s.refresh_files()
+            s.set_notice("Refreshed file list", false)
+        }
+        .OpenPath { path } => {
+            let _ = s.open_path(path)
+        }
+        .JumpLine { line } => {
+            s.jump_to_line(line)
+        }
+        .ToggleTheme => {
+            s.dark_theme = !s.dark_theme
+            s.set_notice(if s.dark_theme { "Switched to Dark theme" } else { "Switched to Light theme" }, false)
+        }
+        .ToggleFind => {
+            s.show_find = !s.show_find
+        }
+        .SetFindQuery { text } => {
+            s.find_query = text.clone()
+            if !s.tabs.is_empty() {
+                let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+                let hits = s.tabs[idx].ed.find(text)
+                s.set_notice(if hits == 0 { "No matches" } else { "$hits match(es)" }, false)
+            }
+        }
+        .SetReplaceText { text } => {
+            s.replace_text = move text
+        }
+        .FindNext => {
+            if !s.tabs.is_empty() {
+                let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+                let _ = s.tabs[idx].ed.find_next()
+                s.tabs[idx].ed.ensure_cursor_visible(30, 80)
+                let st = s.tabs[idx].ed.status.clone()
+                s.set_notice(move st, false)
+            }
+        }
+        .FindPrev => {
+            if !s.tabs.is_empty() {
+                let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+                let _ = s.tabs[idx].ed.find_prev()
+                s.tabs[idx].ed.ensure_cursor_visible(30, 80)
+                let st = s.tabs[idx].ed.status.clone()
+                s.set_notice(move st, false)
+            }
+        }
+        .ReplaceAll => {
+            if !s.tabs.is_empty() {
+                let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+                let q = s.find_query.clone()
+                let rep = s.replace_text.clone()
+                let _ = s.tabs[idx].ed.replace_all(q, rep)
+                let st = s.tabs[idx].ed.status.clone()
+                s.set_notice(move st, false)
+            }
+        }
+        .ToggleLineNumbers => {
+            if !s.tabs.is_empty() {
+                let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+                s.tabs[idx].ed.show_line_numbers = !s.tabs[idx].ed.show_line_numbers
+            }
+        }
+        .ToggleSyntax => {
+            if !s.tabs.is_empty() {
+                let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+                s.tabs[idx].ed.syntax_highlight = !s.tabs[idx].ed.syntax_highlight
+            }
+        }
+        .Undo => {
+            if !s.tabs.is_empty() {
+                let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+                let _ = s.tabs[idx].ed.undo()
+                s.tabs[idx].ed.ensure_cursor_visible(30, 80)
+                let st = s.tabs[idx].ed.status.clone()
+                s.set_notice(move st, false)
+            }
+        }
+        .Redo => {
+            if !s.tabs.is_empty() {
+                let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+                let _ = s.tabs[idx].ed.redo()
+                s.tabs[idx].ed.ensure_cursor_visible(30, 80)
+                let st = s.tabs[idx].ed.status.clone()
+                s.set_notice(move st, false)
+            }
+        }
+        .DuplicateLine => {
+            if !s.tabs.is_empty() {
+                let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+                s.tabs[idx].ed.duplicate_line()
+                let st = s.tabs[idx].ed.status.clone()
+                s.set_notice(move st, false)
+            }
+        }
+        .ToggleBookmark => {
+            if !s.tabs.is_empty() {
+                let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+                s.tabs[idx].ed.toggle_bookmark()
+                let st = s.tabs[idx].ed.status.clone()
+                s.set_notice(move st, false)
+            }
+        }
+        .TrimWhitespace => {
+            if !s.tabs.is_empty() {
+                let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+                let _ = s.tabs[idx].ed.trim_trailing_whitespace()
+                let st = s.tabs[idx].ed.status.clone()
+                s.set_notice(move st, false)
+            }
+        }
+        .EditorText { text } => {
+            if !s.tabs.is_empty() {
+                let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+                s.tabs[idx].ed.insert(text)
+                s.tabs[idx].ed.ensure_cursor_visible(30, 80)
+            }
+        }
+        .EditorKey { key, mods } => {
+            if !s.tabs.is_empty() {
+                let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+                handle_gui_editor_key(mut s.tabs[idx].ed, key, mods)
+            }
+        }
+        .EditorClick { x, y, mods } => {
+            if !s.tabs.is_empty() {
+                let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+                let pos = gui_editor_click_pos(s.tabs[idx].ed, x, y)
+                if mods.shift {
+                    if s.tabs[idx].ed.anchor.is_none() {
+                        s.tabs[idx].ed.anchor = .Some(s.tabs[idx].ed.cursor)
+                    }
+                } else {
+                    s.tabs[idx].ed.anchor = .None
+                }
+                s.tabs[idx].ed.cursor = pos
+                s.editor_focused = true
+            }
+        }
+        .EditorWheel { dy } => {
+            if !s.tabs.is_empty() {
+                let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+                let max_line = if s.tabs[idx].ed.buf.line_count() == 0 { 0 } else { s.tabs[idx].ed.buf.line_count() - 1 }
+                if dy > 0.0 {
+                    s.tabs[idx].ed.scroll_y = std.num.min(s.tabs[idx].ed.scroll_y + 3, max_line)
+                } else if dy < 0.0 {
+                    s.tabs[idx].ed.scroll_y = if s.tabs[idx].ed.scroll_y > 3 { s.tabs[idx].ed.scroll_y - 3 } else { 0 }
+                }
+            }
+        }
+        .PreviewJump { line } => {
+            s.jump_to_line(line)
+        }
+        .Quit => {
+            cmds.quit()
+        }
+    }
+}

@@ -1,0 +1,180 @@
+namespace blood_edit
+
+test "buffer inserts and deletes across lines" {
+    let b = Buffer.from_text("hello world\nsecond line")
+    assert b.line_count() == 2
+    let p = b.insert_text(Pos { line: 0, col: 5 }, ",\nblood")
+    assert p == Pos { line: 1, col: 5 }
+    assert b.to_text() == "hello,\nblood world\nsecond line"
+
+    let deleted = b.delete_range(Pos { line: 0, col: 5 }, Pos { line: 1, col: 5 })
+    assert deleted == Pos { line: 0, col: 5 }
+    assert b.to_text() == "hello world\nsecond line"
+}
+
+test "buffer normalizes CRLF line endings and computes stats" {
+    let b = Buffer.from_text("one two\r\nthree\r\nfour five six")
+    assert b.line_count() == 3
+    let st = b.stats()
+    assert st.lines == 3
+    assert st.words == 6
+    assert st.bytes == 27
+}
+
+test "editor undo and redo restore text and cursor" {
+    let ed = Editor.from_text("alpha", .None)
+    ed.cursor = Pos { line: 0, col: 5 }
+    ed.insert(" beta")
+    assert ed.buf.to_text() == "alpha beta"
+    assert ed.dirty
+
+    assert ed.undo()
+    assert ed.buf.to_text() == "alpha"
+    assert ed.cursor == Pos { line: 0, col: 5 }
+
+    assert ed.redo()
+    assert ed.buf.to_text() == "alpha beta"
+    assert ed.cursor == Pos { line: 0, col: 10 }
+}
+
+test "editor selection, copy, cut, paste, and case transform" {
+    let ed = Editor.from_text("hello blood world", .None)
+    ed.anchor = .Some(Pos { line: 0, col: 6 })
+    ed.cursor = Pos { line: 0, col: 11 }
+    assert ed.selected_text() == "blood"
+
+    assert ed.transform_selection_ascii_case(true)
+    assert ed.buf.to_text() == "hello BLOOD world"
+
+    ed.anchor = .Some(Pos { line: 0, col: 6 })
+    ed.cursor = Pos { line: 0, col: 11 }
+    assert ed.copy_selection()
+    assert ed.clipboard == "BLOOD"
+
+    assert ed.cut()
+    assert ed.buf.to_text() == "hello  world"
+
+    ed.cursor = Pos { line: 0, col: 12 }
+    assert ed.paste()
+    assert ed.buf.to_text() == "hello  worldBLOOD"
+}
+
+test "editor find, next/prev, and replace all" {
+    let ed = Editor.from_text("cat dog cat\nbird cat", .None)
+    let count = ed.find("cat")
+    assert count == 3
+    assert ed.selected_text() == "cat"
+    assert ed.cursor == Pos { line: 0, col: 3 }
+
+    assert ed.find_next()
+    assert ed.cursor == Pos { line: 0, col: 11 }
+    assert ed.find_prev()
+    assert ed.cursor == Pos { line: 0, col: 3 }
+
+    let replaced = ed.replace_all("cat", "fox")
+    assert replaced == 3
+    assert ed.buf.to_text() == "fox dog fox\nbird fox"
+}
+
+test "editor bonus features: auto-indent, duplicate, move lines, bookmarks, trim" {
+    let ed = Editor.from_text("    fn demo() {   \n    let x = 1\n}", .None)
+    ed.cursor = Pos { line: 0, col: 18 }
+    ed.insert_newline()
+    assert ed.buf.line_at(1) == "    "
+
+    ed.cursor = Pos { line: 2, col: 0 }
+    ed.duplicate_line()
+    assert ed.buf.line_count() == 5
+    assert ed.buf.line_at(2) == ed.buf.line_at(3)
+
+    ed.toggle_bookmark()
+    assert ed.is_bookmarked(3)
+    ed.cursor = Pos { line: 0, col: 0 }
+    ed.next_bookmark()
+    assert ed.cursor.line == 3
+
+    let trimmed = ed.trim_trailing_whitespace()
+    assert trimmed >= 1
+    assert ed.buf.line_at(0) == "    fn demo() {"
+}
+
+test "editor opens and saves files on disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-edit-test")?
+        defer std.r#test.TempDir.close(move dir)?
+        let p = std.path.join(dir.path(), "note.txt")
+
+        let ed = Editor.from_text("hello file\nline 2", .None)
+        assert ed.save_to(p)
+        assert !ed.dirty
+
+        let ed2 = Editor.empty()
+        assert ed2.open_file(p)
+        assert ed2.buf.to_text() == "hello file\nline 2"
+        assert ed2.run_command("stats")
+        assert ed2.status.contains("2 lines")
+    }
+}
+
+test "syntax highlighter classifies blood tokens" {
+    let spans = highlight_line("pub fn add(x: u64) -> u64 // sum")
+    assert spans.len() >= 5
+    assert spans[0].kind == TokKind.Keyword
+    assert spans[0].text == "pub"
+    assert spans[spans.len() - 1].kind == TokKind.Comment
+}
+
+test "tui draws editor frame into headless TestApp" {
+    let ed = Editor.from_text("fn main() {\n    let x = 42\n}", .Some("demo.blood"))
+    let state = AppState { ed, view_cols: 80, view_rows: 20 }
+    let app = tui.TestApp.new<Msg>(80, 20)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("BLOOD EDIT")
+    assert app.contains("demo.blood")
+    assert app.contains("fn main()")
+}
+
+test "modifier keys are ignored and shift symbols insert cleanly" {
+    provide { std.sys.Host } {
+        let state = AppState { ed: Editor.empty(), view_cols: 80, view_rows: 20 }
+        let empty_rx: Vec<u8> = []
+        // Kitty Left/Right Shift, Left Ctrl, Left Alt, CapsLock
+        let _ = handle_event(mut state, terminal.Event.Key { code: 57441u32, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }, empty_rx.view_of())
+        let _ = handle_event(mut state, terminal.Event.Key { code: 57447u32, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }, empty_rx.view_of())
+        let _ = handle_event(mut state, terminal.Event.Key { code: 57442u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, empty_rx.view_of())
+        let _ = handle_event(mut state, terminal.Event.Key { code: 57358u32, mods: 0u8, kind: terminal.KEY_PRESS }, empty_rx.view_of())
+        assert state.ed.buf.to_text() == ""
+
+        // Shift+A, #, $
+        let _ = handle_event(mut state, terminal.Event.Key { code: 65u32, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }, empty_rx.view_of())
+        let _ = handle_event(mut state, terminal.Event.Key { code: 35u32, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }, empty_rx.view_of())
+        let _ = handle_event(mut state, terminal.Event.Key { code: 36u32, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }, empty_rx.view_of())
+        assert state.ed.buf.to_text() == "A#$"
+    }
+}
+
+test "mouse click places cursor and drag selects text" {
+    provide { std.sys.Host } {
+        let ed = Editor.from_text("hello world\nsecond line", .None)
+        let state = AppState { ed, view_cols: 80, view_rows: 20 }
+        let empty_rx: Vec<u8> = []
+        let gw = gutter_width(state.ed).to_u32()
+
+        // Click row 1 (first body line), column gw + 6 ("world")
+        let _ = handle_event(mut state, terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: gw + 6u32, row: 1u32, mods: 0u8 }, empty_rx.view_of())
+        assert state.ed.cursor == Pos { line: 0, col: 6 }
+        assert state.ed.anchor.is_none()
+
+        // Drag to column gw + 11 (end of "world")
+        let _ = handle_event(mut state, terminal.Event.Mouse { kind: terminal.MOUSE_DRAG, button: 0u8, col: gw + 11u32, row: 1u32, mods: 0u8 }, empty_rx.view_of())
+        assert state.ed.selected_text() == "world"
+
+        // Release stops dragging
+        let _ = handle_event(mut state, terminal.Event.Mouse { kind: terminal.MOUSE_RELEASE, button: 0u8, col: gw + 11u32, row: 1u32, mods: 0u8 }, empty_rx.view_of())
+        assert !state.dragging
+
+        // Scroll down moves viewport
+        let _ = handle_event(mut state, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0u8, col: 5u32, row: 2u32, mods: 0u8 }, empty_rx.view_of())
+        assert state.ed.scroll_y == 1
+    }
+}

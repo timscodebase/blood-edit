@@ -1,0 +1,724 @@
+namespace blood_edit
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Noop
+}
+
+pub struct AppState {
+    pub ed: Editor
+    pub view_cols: u16 = 80u16
+    pub view_rows: u16 = 24u16
+    pub dragging: bool = false
+}
+
+// Color palette (Tokyo-Night inspired)
+fn bg_main() -> tui.Color { tui.Color.rgb(22, 24, 34) }
+fn bg_gutter() -> tui.Color { tui.Color.rgb(26, 29, 41) }
+fn bg_active() -> tui.Color { tui.Color.rgb(34, 38, 54) }
+fn bg_bar() -> tui.Color { tui.Color.rgb(30, 34, 48) }
+fn bg_prompt() -> tui.Color { tui.Color.rgb(38, 43, 62) }
+fn bg_select() -> tui.Color { tui.Color.rgb(54, 72, 118) }
+fn bg_match() -> tui.Color { tui.Color.rgb(88, 72, 34) }
+fn bg_cursor() -> tui.Color { tui.Color.rgb(192, 202, 245) }
+
+fn fg_main() -> tui.Color { tui.Color.rgb(192, 202, 245) }
+fn fg_dim() -> tui.Color { tui.Color.rgb(104, 114, 146) }
+fn fg_accent() -> tui.Color { tui.Color.rgb(122, 162, 247) }
+fn fg_dirty() -> tui.Color { tui.Color.rgb(247, 118, 142) }
+fn fg_ok() -> tui.Color { tui.Color.rgb(158, 206, 106) }
+fn fg_warn() -> tui.Color { tui.Color.rgb(224, 175, 104) }
+fn fg_kw() -> tui.Color { tui.Color.rgb(187, 154, 247) }
+fn fg_type() -> tui.Color { tui.Color.rgb(42, 195, 222) }
+fn fg_str() -> tui.Color { tui.Color.rgb(158, 206, 106) }
+fn fg_num() -> tui.Color { tui.Color.rgb(255, 158, 100) }
+fn fg_comment() -> tui.Color { tui.Color.rgb(92, 102, 134) }
+fn fg_cursor() -> tui.Color { tui.Color.rgb(22, 24, 34) }
+
+fn token_color(kind: TokKind) -> tui.Color {
+    match kind {
+        .Plain => fg_main(),
+        .Keyword => fg_kw(),
+        .TypeName => fg_type(),
+        .StringLit => fg_str(),
+        .Number => fg_num(),
+        .Comment => fg_comment(),
+        .Punct => fg_main(),
+    }
+}
+
+fn gutter_width(ed: Editor) -> u64 {
+    if !ed.show_line_numbers {
+        return 0
+    }
+    let lines = std.num.max(ed.buf.line_count(), 1)
+    let digits = std.text.show(lines).len()
+    // marker (1) + space (0/1) + digits + " │ " (2 cols)
+    std.num.max(digits, 3) + 4
+}
+
+fn pad_left_u64(n: u64, width: u64) -> str {
+    let s = std.text.show(n)
+    if s.len() >= width {
+        return s
+    }
+    let out = std.bytes.Bytes.new()
+    for _i in 0..(width - s.len()) {
+        out.push_byte(32u8)
+    }
+    out.push_str(s)
+    out.to_str() ?? s
+}
+
+fn prompt_label(mode: Mode) -> str {
+    match mode {
+        .Normal => "",
+        .Find => "Find: ",
+        .ReplaceQuery => "Replace what: ",
+        .ReplaceWith => "Replace with: ",
+        .GotoLine => "Go to line: ",
+        .OpenFile => "Open file: ",
+        .SaveAs => "Save as: ",
+        .Command => "Cmd> ",
+    }
+}
+
+/// Sanitize a single line for terminal display without stripping ordinary UTF-8 text.
+fn safe_display_text(s: str) -> str {
+    if !terminal.has_term_hazard(s) {
+        return s.clone()
+    }
+    let buf = std.bytes.Bytes.new()
+    terminal.push_sanitized(mut buf, s, false)
+    buf.to_str() ?? ""
+}
+
+fn is_in_selection(sel: Option<(Pos, Pos)>, line: u64, col: u64) -> bool {
+    if sel is .Some((a, b)) {
+        let p = Pos { line, col }
+        !pos_lt(p, a) && pos_lt(p, b)
+    } else {
+        false
+    }
+}
+
+fn is_in_match(matches: Vec<SearchMatch>, line: u64, col: u64) -> bool {
+    for m in matches {
+        if m.line == line && col >= m.start_col && col < m.end_col {
+            return true
+        }
+    }
+    false
+}
+
+/// Map a syntax token kind over a byte range into `tui.View` spans with cursor/selection/match overlays.
+fn draw_editor_line(mut v: tui.View<Msg>, ed: Editor, line_idx: u64, content_w: u64) {
+    let raw_line = ed.buf.line_at(line_idx)
+    let is_active_line = line_idx == ed.cursor.line
+    let line_bg = if is_active_line { bg_active() } else { bg_main() }
+    let sel = ed.selection_range()
+
+    // Precompute syntax color per byte when enabled
+    let byte_kinds: Vec<TokKind> = []
+    if ed.syntax_highlight {
+        let spans = highlight_line(raw_line)
+        for sp in spans {
+            for _j in 0..sp.text.len() {
+                byte_kinds.push(sp.kind)
+            }
+        }
+    } else {
+        for _j in 0..raw_line.len() {
+            byte_kinds.push(.Plain)
+        }
+    }
+
+    let gw = gutter_width(ed)
+    let num_w = if gw > 4 { gw - 4 } else { 0 }
+
+    v.row(tui.Box { width: .Fill, background: line_bg }) { mut v =>
+        if ed.show_line_numbers {
+            let bm = if ed.is_bookmarked(line_idx) { "*" } else { " " }
+            let num_str = pad_left_u64(line_idx + 1, num_w)
+            let num_fg = if is_active_line { fg_accent() } else { fg_dim() }
+            let bm_fg = if ed.is_bookmarked(line_idx) { fg_warn() } else { fg_dim() }
+            v.rich(tui.TextOptions { background: bg_gutter(), width: .Fixed { cells: gw.to_u16() } }) { mut v =>
+                v.span(bm, tui.Style { foreground: bm_fg, background: bg_gutter(), bold: ed.is_bookmarked(line_idx) })
+                v.span(" $num_str ", tui.Style { foreground: num_fg, background: bg_gutter(), bold: is_active_line })
+                v.span("|", tui.Style { foreground: fg_dim(), background: bg_gutter() })
+            }
+        }
+
+        // Visible slice of line starting at ed.scroll_x
+        let line_len = raw_line.len()
+        let start = raw_line.floor_char_boundary(std.num.min(ed.scroll_x, line_len))
+        let max_end = raw_line.floor_char_boundary(std.num.min(start + content_w, line_len))
+
+        v.rich(tui.TextOptions { background: line_bg, width: .Fill }) { mut v =>
+            let i = start
+            let emitted_cursor = false
+            loop {
+                if i >= max_end { break }
+                let next = next_char_col(raw_line, i)
+                let ch = safe_display_text(owned_slice(raw_line, i, next))
+                let is_cur = is_active_line && i == ed.cursor.col
+                if is_cur {
+                    emitted_cursor = true
+                }
+                let in_sel = is_in_selection(sel, line_idx, i)
+                let in_match = is_in_match(ed.matches, line_idx, i)
+                let tk = if i < byte_kinds.len() { byte_kinds[i] } else { TokKind.Plain }
+                let fg = if is_cur { fg_cursor() } else { token_color(tk) }
+                let bg = if is_cur {
+                    bg_cursor()
+                } else if in_sel {
+                    bg_select()
+                } else if in_match {
+                    bg_match()
+                } else {
+                    line_bg
+                }
+                v.span(ch, tui.Style { foreground: fg, background: bg, bold: is_cur })
+                i = next
+            }
+            // Cursor at end of line (or on empty line)
+            if is_active_line && !emitted_cursor && ed.cursor.col >= max_end && ed.cursor.col >= start {
+                v.span(" ", tui.Style { foreground: fg_cursor(), background: bg_cursor() })
+            }
+        }
+    }
+}
+
+pub fn draw(s: AppState, mut v: tui.View<Msg>) {
+    let ed = s.ed
+    let rows = std.num.max(s.view_rows.to_u64(), 4)
+    let cols = std.num.max(s.view_cols.to_u64(), 20)
+    // Reserve: 1 header + 1 status/prompt + 1 hints = 3 rows
+    let body_rows = if rows > 3 { rows - 3 } else { 1 }
+    let gw = gutter_width(ed)
+    let content_w = if cols > gw { cols - gw } else { 10 }
+    let st = ed.buf.stats()
+
+    v.col(tui.Box { width: .Fill, height: .Fill, background: bg_main() }) { mut v =>
+        // Header bar
+        v.row(tui.Box { width: .Fill, background: bg_bar(), justify: .SpaceBetween }) { mut v =>
+            let dirty_dot = if ed.dirty { " *" } else { "" }
+            let name = safe_display_text(ed.display_name())
+            let bm_info = if ed.bookmarks.is_empty() { "" } else { "  [BM:${ed.bookmarks.len()}]" }
+            let hl_info = if ed.syntax_highlight { "HL" } else { "TXT" }
+            v.rich(tui.TextOptions { background: bg_bar() }) { mut v =>
+                v.span(" BLOOD EDIT ", tui.Style { foreground: fg_accent(), background: bg_bar(), bold: true })
+                v.span(" $name", tui.Style { foreground: fg_main(), background: bg_bar(), bold: true })
+                v.span(dirty_dot, tui.Style { foreground: fg_dirty(), background: bg_bar(), bold: true })
+                v.span(bm_info, tui.Style { foreground: fg_warn(), background: bg_bar() })
+            }
+            let pos_str = " Ln ${ed.cursor.line + 1}, Col ${ed.cursor.col + 1} | ${st.words}w ${st.lines}L | $hl_info "
+            v.text(pos_str, tui.TextOptions { foreground: fg_dim(), background: bg_bar() })
+        }
+
+        // Body rows
+        v.col(tui.Box { width: .Fill, height: .Fill, background: bg_main() }) { mut v =>
+            for r in 0..body_rows {
+                let line_idx = ed.scroll_y + r
+                if line_idx < ed.buf.line_count() {
+                    draw_editor_line(mut v, ed, line_idx, content_w)
+                } else {
+                    v.row(tui.Box { width: .Fill, background: bg_main() }) { mut v =>
+                        v.text(" ~", tui.TextOptions { foreground: fg_dim(), background: bg_main() })
+                    }
+                }
+            }
+        }
+
+        // Status or active prompt bar
+        if ed.mode is .Normal {
+            let status_fg = if ed.status_is_error { fg_dirty() } else { fg_ok() }
+            let msg = safe_display_text(ed.status)
+            v.row(tui.Box { width: .Fill, background: bg_bar() }) { mut v =>
+                v.text(" $msg", tui.TextOptions { foreground: status_fg, background: bg_bar(), width: .Fill })
+            }
+        } else {
+            let label = prompt_label(ed.mode)
+            let ptext = safe_display_text(ed.prompt_text)
+            v.row(tui.Box { width: .Fill, background: bg_prompt() }) { mut v =>
+                v.rich(tui.TextOptions { background: bg_prompt(), width: .Fill }) { mut v =>
+                    v.span(" $label", tui.Style { foreground: fg_accent(), background: bg_prompt(), bold: true })
+                    v.span(ptext, tui.Style { foreground: fg_main(), background: bg_prompt() })
+                    v.span(" ", tui.Style { foreground: fg_cursor(), background: bg_cursor() })
+                }
+            }
+        }
+
+        // Key-hints bar
+        v.row(tui.Box { width: .Fill, background: bg_bar() }) { mut v =>
+            v.text(
+                " ^S Save  ^O Open  ^F Find  ^R Replace  ^G Goto  ^Z Undo  ^Y Redo  ^D Dup  ^B Mark  ^P Cmd  ^Q Quit",
+                tui.TextOptions { foreground: fg_dim(), background: bg_bar(), width: .Fill },
+            )
+        }
+    }
+}
+
+fn ctrl_chord(c: u32, code: u32, mods: u8) -> bool {
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let no_alt = (mods & terminal.MOD_ALT) == 0u8
+    has_ctrl && no_alt && (code == c || (c >= 97u32 && c <= 122u32 && code == c - 32u32))
+}
+
+fn encode_scalar(code: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    if code < 128u32 {
+        b.push_byte(code.to_u8())
+    } else if code < 2048u32 {
+        b.push_byte((192u32 | (code >> 6)).to_u8())
+        b.push_byte((128u32 | (code & 63u32)).to_u8())
+    } else if code < 65536u32 {
+        b.push_byte((224u32 | (code >> 12)).to_u8())
+        b.push_byte((128u32 | ((code >> 6) & 63u32)).to_u8())
+        b.push_byte((128u32 | (code & 63u32)).to_u8())
+    } else {
+        b.push_byte((240u32 | (code >> 18)).to_u8())
+        b.push_byte((128u32 | ((code >> 12) & 63u32)).to_u8())
+        b.push_byte((128u32 | ((code >> 6) & 63u32)).to_u8())
+        b.push_byte((128u32 | (code & 63u32)).to_u8())
+    }
+    b.to_str() ?? ""
+}
+
+fn submit_prompt(mut ed: Editor) needs { std.sys.Fs } {
+    let mode = ed.mode
+    let text = ed.prompt_text.clone()
+    ed.prompt_text = ""
+    match mode {
+        .Normal => {}
+        .Find => {
+            ed.mode = .Normal
+            let _ = ed.find(text)
+        }
+        .ReplaceQuery => {
+            ed.replace_query = move text
+            ed.mode = .ReplaceWith
+            ed.set_status("Enter replacement text (Enter to replace all, Esc to cancel)")
+        }
+        .ReplaceWith => {
+            let query = ed.replace_query.clone()
+            ed.replace_query = ""
+            ed.mode = .Normal
+            let _ = ed.replace_all(query, text)
+        }
+        .GotoLine => {
+            ed.mode = .Normal
+            let trimmed = text.trim()
+            let parsed = try { std.num.parse_u64(trimmed)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    ed.set_error("Invalid line number: '$trimmed'")
+                    return
+                }
+            }
+            ed.goto_line(parsed)
+        }
+        .OpenFile => {
+            ed.mode = .Normal
+            let _ = ed.open_file(text.trim())
+        }
+        .SaveAs => {
+            ed.mode = .Normal
+            let trimmed = text.trim()
+            if trimmed.is_empty() {
+                ed.set_status("Save cancelled")
+            } else {
+                let _ = ed.save_to(trimmed)
+            }
+        }
+        .Command => {
+            ed.mode = .Normal
+            let _ = ed.run_command(text)
+        }
+    }
+}
+
+fn is_printable_scalar(code: u32) -> bool {
+    // Reject C0/DEL control codes
+    if code < 32u32 || code == 127u32 { return false }
+    // Reject C1 controls
+    if code >= 128u32 && code <= 159u32 { return false }
+    // Reject UTF-16 surrogates (0xD800..0xDFFF) and BMP Private Use Area (0xE000..0xF8FF),
+    // which includes Kitty functional and modifier keys (e.g. Left/Right Shift 57441/57447).
+    if code >= 55296u32 && code <= 63743u32 { return false }
+    // Reject supplemental Private Use Areas (planes 15-16) and out-of-range scalars.
+    if code >= 983040u32 { return false }
+    code < 1114112u32
+}
+
+fn screen_to_pos(s: AppState, col: u32, row: u32) -> Option<Pos> {
+    let rows = std.num.max(s.view_rows.to_u64(), 4)
+    let body_rows = if rows > 3 { rows - 3 } else { 1 }
+    let r = row.to_u64()
+    // Row 0 is the header bar; body starts at row 1.
+    if r == 0 || r > body_rows {
+        return .None
+    }
+    let line_count = s.ed.buf.line_count()
+    if line_count == 0 {
+        return .Some(Pos.zero())
+    }
+    let line = std.num.min(s.ed.scroll_y + (r - 1), line_count - 1)
+    let gw = gutter_width(s.ed)
+    let c = col.to_u64()
+    let vis_col = if c > gw { c - gw } else { 0 }
+    let target_text = s.ed.buf.line_at(line)
+    let start = target_text.floor_char_boundary(std.num.min(s.ed.scroll_x, target_text.len()))
+    // Walk UTF-8 characters from `start` by `vis_col` cells
+    let cur = start
+    let steps: u64 = 0
+    loop {
+        if steps >= vis_col || cur >= target_text.len() { break }
+        cur = next_char_col(target_text, cur)
+        steps = steps + 1
+    }
+    .Some(Pos { line, col: cur })
+}
+
+fn handle_prompt_key(mut ed: Editor, code: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let alt = (mods & terminal.MOD_ALT) != 0u8
+    let super_mod = (mods & terminal.MOD_SUPER) != 0u8
+    if code == terminal.KEY_ESCAPE {
+        ed.mode = .Normal
+        ed.prompt_text = ""
+        ed.set_status("Cancelled")
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        submit_prompt(mut ed)
+        return .Redraw
+    }
+    if code == terminal.KEY_BACKSPACE {
+        if !ed.prompt_text.is_empty() {
+            let prev = prev_char_col(ed.prompt_text, ed.prompt_text.len())
+            ed.prompt_text = owned_slice(ed.prompt_text, 0, prev)
+        }
+        return .Redraw
+    }
+    if ctrl_chord(113u32, code, mods) { // Ctrl+Q
+        return .Quit
+    }
+    if !ctrl && !alt && !super_mod && is_printable_scalar(code) {
+        let ch = encode_scalar(code)
+        ed.prompt_text.push(ch)
+        return .Redraw
+    }
+    .None
+}
+
+fn sync_scroll(mut s: AppState) {
+    let rows = std.num.max(s.view_rows.to_u64(), 4)
+    let body_rows = if rows > 3 { rows - 3 } else { 1 }
+    let cols = std.num.max(s.view_cols.to_u64(), 20)
+    let gw = gutter_width(s.ed)
+    let content_w = if cols > gw + 2 { cols - gw - 2 } else { 8 }
+    s.ed.ensure_cursor_visible(body_rows, content_w)
+}
+
+pub fn handle_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs } {
+    match ev {
+        .Resize { cols, rows, .. } => {
+            s.view_cols = cols.to_u16()
+            s.view_rows = rows.to_u16()
+            sync_scroll(mut s)
+            .Redraw
+        }
+        .Paste { span } => {
+            let raw = rx[span.off.to_u64()..(span.off.to_u64() + span.len.to_u64())]
+            let text = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "" }
+            if !text.is_empty() {
+                if s.ed.mode is .Normal {
+                    s.ed.insert(text)
+                    sync_scroll(mut s)
+                } else {
+                    s.ed.prompt_text.push(text)
+                }
+            }
+            .Redraw
+        }
+        .Mouse { kind, button, col, row, mods, .. } => {
+            if !(s.ed.mode is .Normal) {
+                s.dragging = false
+                return .None
+            }
+            if kind == terminal.MOUSE_SCROLL_UP {
+                let delta: u64 = 3
+                s.ed.scroll_y = if s.ed.scroll_y > delta { s.ed.scroll_y - delta } else { 0 }
+                return .Redraw
+            }
+            if kind == terminal.MOUSE_SCROLL_DOWN {
+                let max_line = if s.ed.buf.line_count() == 0 { 0 } else { s.ed.buf.line_count() - 1 }
+                s.ed.scroll_y = std.num.min(s.ed.scroll_y + 3, max_line)
+                return .Redraw
+            }
+            if kind == terminal.MOUSE_RELEASE {
+                s.dragging = false
+                return .None
+            }
+            if kind == terminal.MOUSE_PRESS && button == 0u8 {
+                if screen_to_pos(s, col, row) is .Some(pos) {
+                    let shift = (mods & terminal.MOD_SHIFT) != 0u8
+                    if shift {
+                        if s.ed.anchor.is_none() {
+                            s.ed.anchor = .Some(s.ed.cursor)
+                        }
+                    } else {
+                        s.ed.anchor = .None
+                    }
+                    s.ed.cursor = pos
+                    s.dragging = true
+                    return .Redraw
+                }
+                return .None
+            }
+            if kind == terminal.MOUSE_DRAG && s.dragging {
+                if screen_to_pos(s, col, row) is .Some(pos) {
+                    if s.ed.anchor.is_none() {
+                        s.ed.anchor = .Some(s.ed.cursor)
+                    }
+                    s.ed.cursor = pos
+                    sync_scroll(mut s)
+                    return .Redraw
+                }
+                return .None
+            }
+            .None
+        }
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE {
+                return .None
+            }
+            if !(s.ed.mode is .Normal) {
+                let act = handle_prompt_key(mut s.ed, code, mods)
+                sync_scroll(mut s)
+                return act
+            }
+            let shift = (mods & terminal.MOD_SHIFT) != 0u8
+            let ctrl = (mods & terminal.MOD_CTRL) != 0u8
+            let alt = (mods & terminal.MOD_ALT) != 0u8
+            let super_mod = (mods & terminal.MOD_SUPER) != 0u8
+
+            // Quit with unsaved safeguard
+            if ctrl_chord(113u32, code, mods) { // Ctrl+Q
+                if s.ed.dirty && !s.ed.quit_pending {
+                    s.ed.quit_pending = true
+                    s.ed.set_error("Unsaved changes! Press Ctrl+Q again to quit, or Ctrl+S to save.")
+                    return .Redraw
+                }
+                return .Quit
+            }
+            if ctrl_chord(115u32, code, mods) { // Ctrl+S
+                let _ = s.ed.save()
+                return .Redraw
+            }
+            if ctrl_chord(111u32, code, mods) { // Ctrl+O
+                s.ed.mode = .OpenFile
+                s.ed.prompt_text = ""
+                s.ed.set_status("Enter file path to open:")
+                return .Redraw
+            }
+            if ctrl_chord(102u32, code, mods) { // Ctrl+F
+                s.ed.mode = .Find
+                s.ed.prompt_text = s.ed.last_query.clone()
+                s.ed.set_status("Find text:")
+                return .Redraw
+            }
+            if ctrl_chord(110u32, code, mods) { // Ctrl+N next match
+                let _ = s.ed.find_next()
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if ctrl_chord(114u32, code, mods) { // Ctrl+R replace
+                s.ed.mode = .ReplaceQuery
+                s.ed.prompt_text = s.ed.last_query.clone()
+                s.ed.set_status("Replace what:")
+                return .Redraw
+            }
+            if ctrl_chord(103u32, code, mods) { // Ctrl+G goto line
+                s.ed.mode = .GotoLine
+                s.ed.prompt_text = ""
+                s.ed.set_status("Go to line number:")
+                return .Redraw
+            }
+            if ctrl_chord(112u32, code, mods) { // Ctrl+P command palette
+                s.ed.mode = .Command
+                s.ed.prompt_text = ""
+                s.ed.set_status("Command palette (type 'help' for list)")
+                return .Redraw
+            }
+            if ctrl_chord(122u32, code, mods) { // Ctrl+Z undo
+                let _ = s.ed.undo()
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if ctrl_chord(121u32, code, mods) { // Ctrl+Y redo
+                let _ = s.ed.redo()
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if ctrl_chord(97u32, code, mods) { // Ctrl+A select all
+                s.ed.select_all()
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if ctrl_chord(99u32, code, mods) { // Ctrl+C copy
+                let _ = s.ed.copy_selection()
+                return .Redraw
+            }
+            if ctrl_chord(120u32, code, mods) { // Ctrl+X cut
+                let _ = s.ed.cut()
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if ctrl_chord(118u32, code, mods) { // Ctrl+V paste
+                let _ = s.ed.paste()
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if ctrl_chord(100u32, code, mods) { // Ctrl+D duplicate line
+                s.ed.duplicate_line()
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if ctrl_chord(98u32, code, mods) { // Ctrl+B toggle bookmark
+                s.ed.toggle_bookmark()
+                return .Redraw
+            }
+            if ctrl_chord(108u32, code, mods) { // Ctrl+L toggle line numbers
+                s.ed.show_line_numbers = !s.ed.show_line_numbers
+                let label = if s.ed.show_line_numbers { "on" } else { "off" }
+                s.ed.set_status("Line numbers: $label")
+                return .Redraw
+            }
+            if alt && (code == 98u32 || code == 66u32) { // Alt+B next bookmark
+                s.ed.next_bookmark()
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if alt && code == terminal.KEY_UP {
+                s.ed.move_line_up()
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if alt && code == terminal.KEY_DOWN {
+                s.ed.move_line_down()
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if code == terminal.KEY_LEFT {
+                if ctrl { s.ed.move_word_left(shift) } else { s.ed.move_left(shift) }
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if code == terminal.KEY_RIGHT {
+                if ctrl { s.ed.move_word_right(shift) } else { s.ed.move_right(shift) }
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if code == terminal.KEY_UP {
+                s.ed.move_up(shift)
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if code == terminal.KEY_DOWN {
+                s.ed.move_down(shift)
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if code == terminal.KEY_HOME {
+                s.ed.move_home(shift)
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if code == terminal.KEY_END {
+                s.ed.move_end(shift)
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if code == terminal.KEY_PAGE_UP {
+                let page = if s.view_rows > 5 { s.view_rows.to_u64() - 4 } else { 1 }
+                s.ed.page_up(page, shift)
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if code == terminal.KEY_PAGE_DOWN {
+                let page = if s.view_rows > 5 { s.view_rows.to_u64() - 4 } else { 1 }
+                s.ed.page_down(page, shift)
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if code == terminal.KEY_ENTER {
+                s.ed.insert_newline()
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if code == terminal.KEY_TAB {
+                s.ed.insert_tab()
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if code == terminal.KEY_BACKSPACE {
+                s.ed.backspace()
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if code == terminal.KEY_DELETE {
+                s.ed.delete_forward()
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            if code == terminal.KEY_ESCAPE {
+                s.ed.clear_selection()
+                s.ed.quit_pending = false
+                s.ed.set_status("Ready")
+                return .Redraw
+            }
+            if !ctrl && !alt && !super_mod && is_printable_scalar(code) {
+                s.ed.insert(encode_scalar(code))
+                sync_scroll(mut s)
+                return .Redraw
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn run_tui() -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let ed = Editor.empty()
+        let args = std.os.args()
+        if args.len() > 0 {
+            let target = args[0].clone()
+            let exists = try { std.sys.Fs.exists(target)? } catch { std.sys.IoError { .. } => false }
+            if exists {
+                let _ = ed.open_file(target)
+            } else {
+                ed.path = .Some(target.clone())
+                ed.set_status("New file: '$target'")
+            }
+        }
+        let state = AppState { ed }
+        let config = tui.RunConfig { title: "blood-edit" }
+        let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(16)
+        defer std.sync.Channel.release(inbox)
+
+        let status = tui.run(
+            mut rt,
+            mut state,
+            config,
+            wake,
+            inbox,
+            { mut s, mut v => draw(s, mut v) },
+            { _, move _ => tui.Action.None },
+            { mut s, ev, rx => handle_event(mut s, ev, rx) },
+        )
+        if status == 0 { 0 } else { 1 }
+}

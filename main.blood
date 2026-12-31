@@ -1,0 +1,38 @@
+namespace blood_edit
+
+/// Native macOS GUI entry point for Blood Edit.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        ui.WindowHost,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Live,
+    } {
+        let state = WorkspaceState.new_welcome()
+        let args = std.os.args()
+        if args.len() > 0 {
+            let target = args[0].clone()
+            let exists = try { std.sys.Fs.exists(target)? } catch { std.sys.IoError { .. } => false }
+            if exists {
+                state.tabs.clear()
+                let _ = state.open_path(target)
+            } else {
+                state.tabs[0].ed = Editor.empty()
+                state.tabs[0].ed.path = .Some(target.clone())
+                state.set_notice("New file: '$target'", false)
+            }
+        }
+        state.refresh_files()
+
+        ui.app.run(
+            "Blood Edit",
+            1180.0,
+            760.0,
+            move state,
+            gui_draw,
+            { mut s, move msg, mut cmds => gui_update(mut s, move msg, mut cmds) },
+        )
+    }
+}

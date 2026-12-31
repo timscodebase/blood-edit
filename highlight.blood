@@ -1,0 +1,133 @@
+namespace blood_edit
+
+/// Token category for lightweight syntax highlighting.
+@derive(Copy, Eq)
+pub enum TokKind {
+    Plain
+    Keyword
+    TypeName
+    StringLit
+    Number
+    Comment
+    Punct
+}
+
+/// A highlighted slice of a single line.
+pub struct Span {
+    pub kind: TokKind
+    pub text: str
+}
+
+fn is_keyword(word: str) -> bool {
+    word == "fn" || word == "pub" || word == "priv" || word == "let" || word == "mut" ||
+    word == "move" || word == "if" || word == "else" || word == "match" || word == "for" ||
+    word == "in" || word == "loop" || word == "while" || word == "break" || word == "continue" ||
+    word == "return" || word == "struct" || word == "enum" || word == "trait" || word == "impl" ||
+    word == "namespace" || word == "needs" || word == "fails" || word == "provide" ||
+    word == "try" || word == "catch" || word == "fail" || word == "defer" || word == "errdefer" ||
+    word == "test" || word == "assert" || word == "true" || word == "false" || word == "def" ||
+    word == "class" || word == "import" || word == "from" || word == "export" || word == "const" ||
+    word == "var" || word == "function" || word == "async" || word == "await" || word == "type" ||
+    word == "where" || word == "is" || word == "view" || word == "linear"
+}
+
+fn is_type_name(word: str) -> bool {
+    if word.is_empty() { return false }
+    let first = word.byte(0)
+    if first >= 65u8 && first <= 90u8 { return true }
+    word == "u8" || word == "u16" || word == "u32" || word == "u64" ||
+    word == "i8" || word == "i16" || word == "i32" || word == "i64" ||
+    word == "f32" || word == "f64" || word == "bool" || word == "str"
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 95u8
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Tokenize a single line into colored spans for Blood / C-like / scripting languages.
+pub fn highlight_line(line: str) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let n = line.len()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let b = line.byte(i)
+        // Line comment: // or #
+        if (b == 47u8 && i + 1 < n && line.byte(i + 1) == 47u8) || b == 35u8 {
+            spans.push(Span { kind: .Comment, text: owned_slice(line, i, n) })
+            break
+        }
+        // String literal: "..."
+        if b == 34u8 {
+            let start = i
+            i = i + 1
+            loop {
+                if i >= n { break }
+                let ch = line.byte(i)
+                if ch == 92u8 && i + 1 < n {
+                    i = i + 2
+                } else if ch == 34u8 {
+                    i = i + 1
+                    break
+                } else {
+                    i = i + 1
+                }
+            }
+            spans.push(Span { kind: .StringLit, text: owned_slice(line, start, i) })
+            continue
+        }
+        // Identifier / keyword / type name
+        if is_ident_start(b) {
+            let start = i
+            i = i + 1
+            loop {
+                if i >= n { break }
+                if !is_word_byte(line.byte(i)) { break }
+                i = i + 1
+            }
+            let word = owned_slice(line, start, i)
+            let kind = if is_keyword(word) {
+                TokKind.Keyword
+            } else if is_type_name(word) {
+                TokKind.TypeName
+            } else {
+                TokKind.Plain
+            }
+            spans.push(Span { kind, text: move word })
+            continue
+        }
+        // Number literal
+        if is_digit(b) {
+            let start = i
+            i = i + 1
+            loop {
+                if i >= n { break }
+                let ch = line.byte(i)
+                if !is_digit(ch) && ch != 46u8 && ch != 95u8 && ch != 117u8 && ch != 105u8 && ch != 102u8 {
+                    break
+                }
+                i = i + 1
+            }
+            spans.push(Span { kind: .Number, text: owned_slice(line, start, i) })
+            continue
+        }
+        // Plain/punctuation run
+        let start = i
+        i = i + 1
+        loop {
+            if i >= n { break }
+            let ch = line.byte(i)
+            if ch == 34u8 || ch == 35u8 || is_ident_start(ch) || is_digit(ch) ||
+                (ch == 47u8 && i + 1 < n && line.byte(i + 1) == 47u8) {
+                break
+            }
+            i = i + 1
+        }
+        spans.push(Span { kind: .Plain, text: owned_slice(line, start, i) })
+    }
+    spans
+}

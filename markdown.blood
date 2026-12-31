@@ -1,0 +1,239 @@
+namespace blood_edit
+
+/// Block-level element parsed from a Markdown document for live preview rendering.
+pub enum MdBlockKind {
+    Heading { level: u8 }
+    Paragraph
+    CodeBlock { lang: str }
+    Blockquote
+    Callout { kind: str }
+    BulletItem
+    NumberedItem { num: str }
+    TaskItem { checked: bool }
+    Rule
+    Blank
+}
+
+/// A parsed Markdown block retaining its 0-based source line index.
+pub struct MdBlock {
+    pub kind: MdBlockKind
+    pub text: str
+    pub line: u64
+}
+
+/// Heading entry used by the sidebar Outline view.
+pub struct OutlineItem {
+    pub level: u8
+    pub title: str
+    pub line: u64
+}
+
+fn is_hr_line(trimmed: str) -> bool {
+    let n = trimmed.len()
+    if n < 3 { return false }
+    let first = trimmed.byte(0)
+    if first != 45u8 && first != 42u8 && first != 95u8 { return false }
+    let count: u64 = 0
+    for i in 0..n {
+        let b = trimmed.byte(i)
+        if b == first {
+            count = count + 1
+        } else if b != 32u8 && b != 9u8 {
+            return false
+        }
+    }
+    count >= 3
+}
+
+fn parse_heading(trimmed: str) -> Option<(u8, str)> {
+    let n = trimmed.len()
+    let level: u64 = 0
+    loop {
+        if level >= n || level >= 6 { break }
+        if trimmed.byte(level) != 35u8 { break } // '#'
+        level = level + 1
+    }
+    if level == 0 { return .None }
+    if level < n && trimmed.byte(level) != 32u8 && trimmed.byte(level) != 9u8 {
+        return .None
+    }
+    let title = owned_slice(trimmed, level, n).trim()
+    .Some((level.to_u8(), title))
+}
+
+fn parse_numbered(trimmed: str) -> Option<(str, str)> {
+    let n = trimmed.len()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let b = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        i = i + 1
+    }
+    if i == 0 || i + 1 >= n { return .None }
+    let sep = trimmed.byte(i)
+    if sep != 46u8 && sep != 41u8 { return .None } // '.' or ')'
+    if trimmed.byte(i + 1) != 32u8 { return .None }
+    let num = owned_slice(trimmed, 0, i + 1)
+    let rest = owned_slice(trimmed, i + 2, n)
+    .Some((num, rest))
+}
+
+fn parse_callout_marker(text: str) -> Option<str> {
+    let t = text.trim()
+    if t.starts_with("[!NOTE]") { return .Some("NOTE") }
+    if t.starts_with("[!TIP]") { return .Some("TIP") }
+    if t.starts_with("[!IMPORTANT]") { return .Some("IMPORTANT") }
+    if t.starts_with("[!WARNING]") { return .Some("WARNING") }
+    if t.starts_with("[!CAUTION]") { return .Some("CAUTION") }
+    .None
+}
+
+/// Remove simple inline Markdown delimiters (`**`, `__`, `` ` ``) for clean preview display.
+pub fn strip_inline_md(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let b = s.byte(i)
+        if (b == 42u8 || b == 95u8) && i + 1 < n && s.byte(i + 1) == b {
+            i = i + 2
+            continue
+        }
+        if b == 96u8 { // backtick
+            i = i + 1
+            continue
+        }
+        out.push_byte(b)
+        i = i + 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Parse lines into a flat list of Markdown blocks suitable for native `ui.View` rendering.
+pub fn parse_markdown(lines: [str]) -> Vec<MdBlock> {
+    let out: Vec<MdBlock> = []
+    let in_code = false
+    let code_lang = ""
+    let code_start: u64 = 0
+    let code_lines: Vec<str> = []
+
+    for i in 0..lines.len() {
+        let raw = lines[i].clone()
+        let trimmed = raw.trim()
+
+        if in_code {
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                out.push(MdBlock {
+                    kind: .CodeBlock { lang: code_lang.clone() },
+                    text: std.text.join(code_lines, "\n"),
+                    line: code_start,
+                })
+                in_code = false
+                code_lang = ""
+                code_lines.clear()
+            } else {
+                code_lines.push(move raw)
+            }
+            continue
+        }
+
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code = true
+            code_start = i
+            code_lang = owned_slice(trimmed, 3, trimmed.len()).trim()
+            code_lines.clear()
+            continue
+        }
+
+        if trimmed.is_empty() {
+            out.push(MdBlock { kind: .Blank, text: "", line: i })
+            continue
+        }
+
+        if is_hr_line(trimmed) {
+            out.push(MdBlock { kind: .Rule, text: "", line: i })
+            continue
+        }
+
+        if parse_heading(trimmed) is .Some((level, title)) {
+            out.push(MdBlock { kind: .Heading { level }, text: move title, line: i })
+            continue
+        }
+
+        // Task items: - [ ] / - [x] / * [ ] / * [x]
+        if trimmed.starts_with("- [ ] ") || trimmed.starts_with("* [ ] ") {
+            out.push(MdBlock { kind: .TaskItem { checked: false }, text: owned_slice(trimmed, 6, trimmed.len()), line: i })
+            continue
+        }
+        if trimmed.starts_with("- [x] ") || trimmed.starts_with("- [X] ") ||
+           trimmed.starts_with("* [x] ") || trimmed.starts_with("* [X] ") {
+            out.push(MdBlock { kind: .TaskItem { checked: true }, text: owned_slice(trimmed, 6, trimmed.len()), line: i })
+            continue
+        }
+
+        // Bullet list item
+        if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+            out.push(MdBlock { kind: .BulletItem, text: owned_slice(trimmed, 2, trimmed.len()), line: i })
+            continue
+        }
+
+        // Numbered list item
+        if parse_numbered(trimmed) is .Some((num, rest)) {
+            out.push(MdBlock { kind: .NumberedItem { num }, text: move rest, line: i })
+            continue
+        }
+
+        // Blockquote / GFM callout
+        if trimmed.starts_with(">") {
+            let body = if trimmed.starts_with("> ") {
+                owned_slice(trimmed, 2, trimmed.len())
+            } else {
+                owned_slice(trimmed, 1, trimmed.len()).trim()
+            }
+            if parse_callout_marker(body) is .Some(kind) {
+                let after_len = kind.len() + 3 // "[!KIND]"
+                let msg = if body.len() > after_len {
+                    owned_slice(body, after_len, body.len()).trim()
+                } else {
+                    ""
+                }
+                out.push(MdBlock { kind: .Callout { kind }, text: move msg, line: i })
+            } else {
+                out.push(MdBlock { kind: .Blockquote, text: move body, line: i })
+            }
+            continue
+        }
+
+        out.push(MdBlock { kind: .Paragraph, text: move raw, line: i })
+    }
+
+    if in_code {
+        out.push(MdBlock {
+            kind: .CodeBlock { lang: code_lang },
+            text: std.text.join(code_lines, "\n"),
+            line: code_start,
+        })
+    }
+
+    out
+}
+
+/// Extract heading outline items (ignoring headings inside fenced code blocks).
+pub fn extract_outline(lines: [str]) -> Vec<OutlineItem> {
+    let out: Vec<OutlineItem> = []
+    let in_code = false
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code = !in_code
+            continue
+        }
+        if in_code { continue }
+        if parse_heading(trimmed) is .Some((level, title)) {
+            out.push(OutlineItem { level, title, line: i })
+        }
+    }
+    out
+}

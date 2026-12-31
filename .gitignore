@@ -1,0 +1,15 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.dylib
+*.so
+*.a
+/blood-edit
+/blood_edit
+BloodEdit.app/
+.DS_Store

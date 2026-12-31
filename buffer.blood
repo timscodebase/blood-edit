@@ -1,0 +1,315 @@
+namespace blood_edit
+
+/// A cursor or anchor position in the buffer, indexed by 0-based line and UTF-8 byte column.
+@derive(Copy, Eq)
+pub struct Pos {
+    pub line: u64
+    pub col: u64
+}
+
+pub fn Pos.zero() -> Pos {
+    Pos { line: 0, col: 0 }
+}
+
+pub fn pos_lt(a: Pos, b: Pos) -> bool {
+    if a.line != b.line {
+        a.line < b.line
+    } else {
+        a.col < b.col
+    }
+}
+
+pub fn pos_min(a: Pos, b: Pos) -> Pos {
+    if pos_lt(a, b) { a } else { b }
+}
+
+pub fn pos_max(a: Pos, b: Pos) -> Pos {
+    if pos_lt(a, b) { b } else { a }
+}
+
+/// Normalize line endings (`\r\n` and lone `\r`) into `\n` and split into lines.
+/// Always returns at least one line.
+pub fn split_lines_normalized(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let n = text.len()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let b = text.byte(i)
+        if b == 13u8 { // '\r'
+            out.push(cur.to_str() ?? "")
+            cur.clear()
+            if i + 1 < n && text.byte(i + 1) == 10u8 {
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+        } else if b == 10u8 { // '\n'
+            out.push(cur.to_str() ?? "")
+            cur.clear()
+            i = i + 1
+        } else {
+            cur.push_byte(b)
+            i = i + 1
+        }
+    }
+    out.push(cur.to_str() ?? "")
+    out
+}
+
+/// Find the previous UTF-8 character boundary strictly before `col` (or 0).
+pub fn prev_char_col(line: str, col: u64) -> u64 {
+    let n = line.len()
+    let c = std.num.min(col, n)
+    if c == 0 { return 0 }
+    let p = c - 1
+    loop {
+        if p == 0 { break }
+        if line.is_char_boundary(p) { break }
+        p = p - 1
+    }
+    p
+}
+
+/// Find the next UTF-8 character boundary strictly after `col` (or `line.len()`).
+pub fn next_char_col(line: str, col: u64) -> u64 {
+    let n = line.len()
+    let c = std.num.min(col, n)
+    if c >= n { return n }
+    let p = c + 1
+    loop {
+        if p >= n { return n }
+        if line.is_char_boundary(p) { return p }
+        p = p + 1
+    }
+    n
+}
+
+pub fn is_word_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) ||
+    (b >= 65u8 && b <= 90u8) ||
+    (b >= 48u8 && b <= 57u8) ||
+    b == 95u8 // '_'
+}
+
+/// Compute leading indentation (spaces and tabs) of a line.
+pub fn leading_indent(line: str) -> str {
+    let n = line.len()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let b = line.byte(i)
+        if b != 32u8 && b != 9u8 { break }
+        i = i + 1
+    }
+    if i == 0 { "" } else { line[0..i].clone() }
+}
+
+/// Slice a string safely into a newly owned `str`, clamping to UTF-8 boundaries.
+pub fn owned_slice(s: str, a: u64, b: u64) -> str {
+    let n = s.len()
+    let lo = s.floor_char_boundary(std.num.min(a, n))
+    let hi = s.floor_char_boundary(std.num.min(b, n))
+    if lo >= hi { "" } else { s[lo..hi].clone() }
+}
+
+/// A line-oriented UTF-8 text buffer with clean editing primitives.
+pub struct Buffer {
+    pub lines: Vec<str>
+}
+
+pub fn Buffer.empty() -> Buffer {
+    let lines: Vec<str> = []
+    lines.push("")
+    Buffer { lines }
+}
+
+pub fn Buffer.from_text(text: str) -> Buffer {
+    Buffer { lines: split_lines_normalized(text) }
+}
+
+pub fn Buffer.line_count(b: Buffer) -> u64 {
+    b.lines.len()
+}
+
+pub fn Buffer.line_at(b: Buffer, idx: u64) -> str {
+    if idx >= b.lines.len() {
+        ""
+    } else {
+        b.lines[idx].clone()
+    }
+}
+
+pub fn Buffer.line_len(b: Buffer, idx: u64) -> u64 {
+    if idx >= b.lines.len() { 0 } else { b.lines[idx].len() }
+}
+
+pub fn Buffer.clamp_pos(b: Buffer, p: Pos) -> Pos {
+    if b.lines.is_empty() {
+        return Pos.zero()
+    }
+    let line = std.num.min(p.line, b.lines.len() - 1)
+    let text = b.lines[line].clone()
+    let col = text.floor_char_boundary(std.num.min(p.col, text.len()))
+    Pos { line, col }
+}
+
+pub fn Buffer.to_text(b: Buffer) -> str {
+    std.text.join(b.lines, "\n")
+}
+
+/// Replace `lines[idx]` with `new_line`.
+pub fn Buffer.set_line(mut b: Buffer, idx: u64, move new_line: str) {
+    if idx < b.lines.len() {
+        try {
+            let _old = std.Vec.replace(mut b.lines, idx, move new_line)?
+        } catch {
+            std.NotFound { .. } => {}
+        }
+    }
+}
+
+/// Insert `text` (may contain newlines) at `pos`. Returns the new position after the inserted text.
+pub fn Buffer.insert_text(mut b: Buffer, pos: Pos, text: str) -> Pos {
+    if text.is_empty() {
+        return b.clamp_pos(pos)
+    }
+    if b.lines.is_empty() {
+        b.lines.push("")
+    }
+    let p = b.clamp_pos(pos)
+    let cur = b.lines[p.line].clone()
+    let prefix = owned_slice(cur, 0, p.col)
+    let suffix = owned_slice(cur, p.col, cur.len())
+    let parts = split_lines_normalized(text)
+    if parts.len() == 1 {
+        let combined = "$prefix${parts[0]}$suffix"
+        let end_col = prefix.len() + parts[0].len()
+        b.set_line(p.line, move combined)
+        return Pos { line: p.line, col: end_col }
+    }
+    // Multi-line insert
+    let first_line = "$prefix${parts[0]}"
+    let last_idx = parts.len() - 1
+    let last_part = parts[last_idx].clone()
+    let last_line = "$last_part$suffix"
+    let new_lines: Vec<str> = []
+    for i in 0..p.line {
+        new_lines.push(b.lines[i].clone())
+    }
+    new_lines.push(move first_line)
+    for j in 1..last_idx {
+        new_lines.push(parts[j].clone())
+    }
+    new_lines.push(move last_line)
+    for k in (p.line + 1)..b.lines.len() {
+        new_lines.push(b.lines[k].clone())
+    }
+    b.lines = move new_lines
+    Pos { line: p.line + last_idx, col: last_part.len() }
+}
+
+/// Extract text strictly between `start` and `end` (in either order).
+pub fn Buffer.slice_text(b: Buffer, a: Pos, c: Pos) -> str {
+    let start = b.clamp_pos(pos_min(a, c))
+    let end = b.clamp_pos(pos_max(a, c))
+    if start == end {
+        return ""
+    }
+    if start.line == end.line {
+        return owned_slice(b.lines[start.line], start.col, end.col)
+    }
+    let out: Vec<str> = []
+    let first = b.lines[start.line].clone()
+    out.push(owned_slice(first, start.col, first.len()))
+    for i in (start.line + 1)..end.line {
+        out.push(b.lines[i].clone())
+    }
+    let last = b.lines[end.line].clone()
+    out.push(owned_slice(last, 0, end.col))
+    std.text.join(out, "\n")
+}
+
+/// Delete text between `a` and `c` (in either order). Returns the collapsed position.
+pub fn Buffer.delete_range(mut b: Buffer, a: Pos, c: Pos) -> Pos {
+    let start = b.clamp_pos(pos_min(a, c))
+    let end = b.clamp_pos(pos_max(a, c))
+    if start == end {
+        return start
+    }
+    if start.line == end.line {
+        let cur = b.lines[start.line].clone()
+        let left = owned_slice(cur, 0, start.col)
+        let right = owned_slice(cur, end.col, cur.len())
+        let merged = "$left$right"
+        b.set_line(start.line, move merged)
+        return start
+    }
+    let first = b.lines[start.line].clone()
+    let last = b.lines[end.line].clone()
+    let left = owned_slice(first, 0, start.col)
+    let right = owned_slice(last, end.col, last.len())
+    let merged = "$left$right"
+    let new_lines: Vec<str> = []
+    for i in 0..start.line {
+        new_lines.push(b.lines[i].clone())
+    }
+    new_lines.push(move merged)
+    for k in (end.line + 1)..b.lines.len() {
+        new_lines.push(b.lines[k].clone())
+    }
+    b.lines = move new_lines
+    start
+}
+
+/// Swap lines `i` and `j` if both are in bounds.
+pub fn Buffer.swap_lines(mut b: Buffer, i: u64, j: u64) -> bool {
+    if i >= b.lines.len() || j >= b.lines.len() || i == j {
+        return false
+    }
+    let li = b.lines[i].clone()
+    let lj = b.lines[j].clone()
+    b.set_line(i, move lj)
+    b.set_line(j, move li)
+    true
+}
+
+/// Compute basic document statistics: lines, words, characters (UTF-8 codepoints), bytes.
+@derive(Copy, Eq)
+pub struct DocStats {
+    pub lines: u64
+    pub words: u64
+    pub chars: u64
+    pub bytes: u64
+}
+
+pub fn Buffer.stats(b: Buffer) -> DocStats {
+    let lines = b.lines.len()
+    let words: u64 = 0
+    let chars: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..lines {
+        let line = b.lines[i].clone()
+        bytes = bytes + line.len()
+        if i + 1 < lines {
+            bytes = bytes + 1 // '\n'
+            chars = chars + 1
+        }
+        let in_word = false
+        for _c in line.chars() {
+            chars = chars + 1
+        }
+        for j in 0..line.len() {
+            let ch = line.byte(j)
+            let is_ws = ch == 32u8 || ch == 9u8 || ch == 13u8 || ch == 10u8
+            if is_ws {
+                in_word = false
+            } else if !in_word {
+                words = words + 1
+                in_word = true
+            }
+        }
+    }
+    DocStats { lines, words, chars, bytes }
+}

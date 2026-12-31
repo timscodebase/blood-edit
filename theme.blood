@@ -1,0 +1,135 @@
+namespace blood_edit
+
+/// FullBleed-inspired native macOS color palette (Dark and Light themes).
+@derive(Copy)
+pub struct GuiPalette {
+    pub is_dark: bool
+    pub bg_window: ui.Color
+    pub bg_sidebar: ui.Color
+    pub bg_toolbar: ui.Color
+    pub bg_tab_bar: ui.Color
+    pub bg_tab_active: ui.Color
+    pub bg_editor: ui.Color
+    pub bg_preview: ui.Color
+    pub bg_gutter: ui.Color
+    pub bg_active_line: ui.Color
+    pub bg_code: ui.Color
+    pub bg_selection: ui.Color
+    pub bg_match: ui.Color
+    pub bg_cursor: ui.Color
+    pub bg_button: ui.Color
+    pub bg_button_hover: ui.Color
+    pub bg_status: ui.Color
+    pub bg_callout_note: ui.Color
+    pub bg_callout_warn: ui.Color
+    pub bg_callout_caution: ui.Color
+    pub border: ui.Color
+    pub fg_text: ui.Color
+    pub fg_muted: ui.Color
+    pub fg_accent: ui.Color
+    pub fg_dirty: ui.Color
+    pub fg_ok: ui.Color
+    pub fg_warn: ui.Color
+    pub fg_kw: ui.Color
+    pub fg_type: ui.Color
+    pub fg_str: ui.Color
+    pub fg_num: ui.Color
+    pub fg_comment: ui.Color
+    pub fg_cursor: ui.Color
+}
+
+fn c(r: u8, g: u8, b: u8) -> ui.Color {
+    ui.Color.srgb(r, g, b, 1.0)
+}
+
+pub fn palette_dark() -> GuiPalette {
+    GuiPalette {
+        is_dark: true,
+        bg_window: c(18, 20, 28),
+        bg_sidebar: c(22, 25, 35),
+        bg_toolbar: c(26, 29, 41),
+        bg_tab_bar: c(21, 23, 33),
+        bg_tab_active: c(32, 36, 52),
+        bg_editor: c(19, 21, 30),
+        bg_preview: c(23, 25, 35),
+        bg_gutter: c(22, 24, 34),
+        bg_active_line: c(30, 34, 49),
+        bg_code: c(14, 16, 24),
+        bg_selection: c(52, 74, 122),
+        bg_match: c(92, 74, 34),
+        bg_cursor: c(130, 170, 255),
+        bg_button: c(36, 41, 58),
+        bg_button_hover: c(48, 54, 76),
+        bg_status: c(24, 27, 38),
+        bg_callout_note: c(28, 38, 60),
+        bg_callout_warn: c(56, 45, 28),
+        bg_callout_caution: c(58, 30, 38),
+        border: c(42, 47, 66),
+        fg_text: c(216, 222, 244),
+        fg_muted: c(122, 132, 164),
+        fg_accent: c(122, 162, 247),
+        fg_dirty: c(247, 118, 142),
+        fg_ok: c(158, 206, 106),
+        fg_warn: c(224, 175, 104),
+        fg_kw: c(187, 154, 247),
+        fg_type: c(42, 195, 222),
+        fg_str: c(158, 206, 106),
+        fg_num: c(255, 158, 100),
+        fg_comment: c(96, 108, 142),
+        fg_cursor: c(18, 20, 28),
+    }
+}
+
+pub fn palette_light() -> GuiPalette {
+    GuiPalette {
+        is_dark: false,
+        bg_window: c(246, 246, 249),
+        bg_sidebar: c(238, 239, 244),
+        bg_toolbar: c(242, 243, 247),
+        bg_tab_bar: c(234, 235, 241),
+        bg_tab_active: c(255, 255, 255),
+        bg_editor: c(252, 252, 254),
+        bg_preview: c(255, 255, 255),
+        bg_gutter: c(244, 245, 249),
+        bg_active_line: c(238, 242, 252),
+        bg_code: c(243, 244, 248),
+        bg_selection: c(186, 210, 250),
+        bg_match: c(255, 232, 160),
+        bg_cursor: c(46, 96, 214),
+        bg_button: c(228, 230, 238),
+        bg_button_hover: c(216, 219, 230),
+        bg_status: c(238, 239, 244),
+        bg_callout_note: c(232, 240, 254),
+        bg_callout_warn: c(254, 243, 224),
+        bg_callout_caution: c(253, 234, 238),
+        border: c(214, 217, 228),
+        fg_text: c(34, 38, 52),
+        fg_muted: c(110, 118, 140),
+        fg_accent: c(46, 96, 214),
+        fg_dirty: c(212, 64, 92),
+        fg_ok: c(56, 132, 68),
+        fg_warn: c(176, 112, 24),
+        fg_kw: c(124, 62, 198),
+        fg_type: c(18, 126, 152),
+        fg_str: c(52, 128, 58),
+        fg_num: c(194, 92, 28),
+        fg_comment: c(132, 140, 162),
+        fg_cursor: c(255, 255, 255),
+    }
+}
+
+pub fn gui_palette(is_dark: bool) -> GuiPalette {
+    if is_dark { palette_dark() } else { palette_light() }
+}
+
+pub fn gui_token_color(p: GuiPalette, kind: TokKind) -> ui.Color {
+    match kind {
+        .Plain => p.fg_text,
+        .Keyword => p.fg_kw,
+        .TypeName => p.fg_type,
+        .StringLit => p.fg_str,
+        .Number => p.fg_num,
+        .Comment => p.fg_comment,
+        .Punct => p.fg_text,
+    }
+}

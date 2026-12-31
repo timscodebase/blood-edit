@@ -1,0 +1,294 @@
+namespace blood_edit
+
+/// Main workspace editing mode (inspired by FullBleed).
+@derive(Copy, Eq)
+pub enum ViewMode {
+    Source
+    Split
+    Preview
+}
+
+/// Active left-sidebar tab.
+@derive(Copy, Eq)
+pub enum SidebarTab {
+    Files
+    Outline
+}
+
+/// Entry displayed in the sidebar file browser.
+pub struct FileItem {
+    pub name: str
+    pub path: str
+    pub is_dir: bool
+}
+
+/// Single open tab owning its own `Editor` state.
+pub struct DocTab {
+    pub id: u64
+    pub ed: Editor
+}
+
+pub fn DocTab.title(tab: DocTab) -> str {
+    if tab.ed.path is .Some(p) {
+        let name = try { std.path.file_name_in(std.path.host_flavor(), p)? } catch {
+            std.NotFound { .. } => p.clone()
+        }
+        if name.is_empty() { p.clone() } else { name }
+    } else {
+        "Untitled"
+    }
+}
+
+/// Default welcome document shown when launching without a file argument.
+pub fn welcome_markdown() -> str {
+    let lines: Vec<str> = [
+        "# Blood Edit",
+        "",
+        "A fast, native macOS code & Markdown editor built in **Blood**.",
+        "",
+        "> [!TIP] Switch between **Source**, **Split**, and **Preview** in the toolbar — or use `Cmd+1`, `Cmd+2`, `Cmd+3`.",
+        "",
+        "## Quick Start",
+        "",
+        "- [x] Native macOS window powered by `ui` & `ui.app`",
+        "- [x] Multiple document tabs, file browser, and live heading outline",
+        "- [x] Live Markdown preview with GFM callouts, task lists, and syntax-highlighted code blocks",
+        "- [ ] Click any heading in the **Outline** sidebar to jump straight to it",
+        "",
+        "## Code Highlighting",
+        "",
+        "```blood",
+        "pub fn greet(name: str) -> str {",
+        "    // Native Blood syntax highlighting",
+        "    let count = 42",
+        "    \"Hello, $$name! ($$count)\"",
+        "}",
+        "```",
+        "",
+        "## Keyboard Shortcuts",
+        "",
+        "- `Cmd+N` — New tab",
+        "- `Cmd+O` — Open file (native macOS dialog)",
+        "- `Cmd+S` — Save file (native macOS dialog)",
+        "- `Cmd+F` — Toggle Find & Replace bar",
+        "- `Cmd+Z` / `Cmd+Shift+Z` — Undo / Redo",
+        "- `Cmd+1` / `Cmd+2` / `Cmd+3` — Source / Split / Preview",
+        "- `Cmd+\\` — Toggle sidebar",
+        "- `Cmd+D` — Duplicate line",
+        "- `Cmd+B` — Toggle bookmark",
+    ]
+    std.text.join(lines, "\n")
+}
+
+/// Full GUI application state across all open tabs and chrome panels.
+pub struct WorkspaceState {
+    pub tabs: Vec<DocTab>
+    pub active_idx: u64 = 0
+    pub next_tab_id: u64 = 1
+    pub view_mode: ViewMode = .Split
+    pub sidebar_open: bool = true
+    pub sidebar_tab: SidebarTab = .Files
+    pub dark_theme: bool = true
+    pub show_find: bool = false
+    pub find_query: str = ""
+    pub replace_text: str = ""
+    pub cwd: str = "."
+    pub files: Vec<FileItem> = []
+    pub editor_focused: bool = true
+    pub preview_scroll_line: u64 = 0
+    pub notice: str = "Ready"
+    pub notice_is_error: bool = false
+}
+
+pub fn WorkspaceState.new_welcome() -> WorkspaceState {
+    let ed = Editor.from_text(welcome_markdown(), .None)
+    ed.set_status("Welcome to Blood Edit")
+    let tabs: Vec<DocTab> = [DocTab { id: 1, ed }]
+    WorkspaceState {
+        tabs,
+        active_idx: 0,
+        next_tab_id: 2,
+        view_mode: .Split,
+        sidebar_open: true,
+        sidebar_tab: .Files,
+        dark_theme: true,
+        show_find: false,
+        find_query: "",
+        replace_text: "",
+        cwd: ".",
+        files: [],
+        editor_focused: true,
+        preview_scroll_line: 0,
+        notice: "Ready",
+        notice_is_error: false,
+    }
+}
+
+pub fn WorkspaceState.set_notice(mut s: WorkspaceState, move msg: str, is_error: bool) {
+    s.notice = move msg
+    s.notice_is_error = is_error
+}
+
+pub fn WorkspaceState.active_tab_title(s: WorkspaceState) -> str {
+    if s.tabs.is_empty() { return "Untitled" }
+    let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+    s.tabs[idx].title()
+}
+
+pub fn WorkspaceState.new_tab(mut s: WorkspaceState, text: str, path: Option<str>) {
+    let id = s.next_tab_id
+    s.next_tab_id = id + 1
+    let ed = Editor.from_text(text, path)
+    s.tabs.push(DocTab { id, ed })
+    s.active_idx = s.tabs.len() - 1
+    s.editor_focused = true
+    s.preview_scroll_line = 0
+    s.set_notice("Opened new tab", false)
+}
+
+pub fn WorkspaceState.select_tab(mut s: WorkspaceState, idx: u64) {
+    if idx < s.tabs.len() {
+        s.active_idx = idx
+        s.preview_scroll_line = 0
+        s.editor_focused = true
+    }
+}
+
+pub fn WorkspaceState.close_tab(mut s: WorkspaceState, idx: u64) {
+    if idx >= s.tabs.len() { return }
+    if s.tabs.len() == 1 {
+        s.tabs[0].ed = Editor.empty()
+        s.active_idx = 0
+        s.set_notice("Cleared tab", false)
+        return
+    }
+    let kept: Vec<DocTab> = []
+    for i in 0..s.tabs.len() {
+        if i != idx {
+            let src = s.tabs[i].ed
+            let ed = Editor.from_text(src.buf.to_text(), src.path.clone())
+            ed.cursor = src.cursor
+            ed.anchor = src.anchor
+            ed.dirty = src.dirty
+            ed.scroll_y = src.scroll_y
+            ed.scroll_x = src.scroll_x
+            ed.show_line_numbers = src.show_line_numbers
+            ed.syntax_highlight = src.syntax_highlight
+            ed.bookmarks = src.bookmarks.clone()
+            ed.last_query = src.last_query.clone()
+            ed.refresh_search()
+            kept.push(DocTab { id: s.tabs[i].id, ed })
+        }
+    }
+    s.tabs = move kept
+    if s.active_idx >= s.tabs.len() {
+        s.active_idx = s.tabs.len() - 1
+    }
+    s.set_notice("Closed tab", false)
+}
+
+pub fn WorkspaceState.open_path(mut s: WorkspaceState, path: str) -> bool needs { std.sys.Fs } {
+    // Focus existing tab if already open
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].ed.path is .Some(p) {
+            if p == path {
+                s.active_idx = i
+                s.set_notice("Switched to '$path'", false)
+                return true
+            }
+        }
+    }
+    let ed = Editor.empty()
+    if !ed.open_file(path) {
+        let err = ed.status.clone()
+        s.set_notice(move err, true)
+        return false
+    }
+    let id = s.next_tab_id
+    s.next_tab_id = id + 1
+    s.tabs.push(DocTab { id, ed })
+    s.active_idx = s.tabs.len() - 1
+    s.preview_scroll_line = 0
+    s.editor_focused = true
+    let parent = try { std.path.parent_in(std.path.host_flavor(), path)? } catch {
+        std.NotFound { .. } => ""
+    }
+    if !parent.is_empty() {
+        s.cwd = parent
+        s.refresh_files()
+    }
+    s.set_notice("Opened '$path'", false)
+    true
+}
+
+pub fn WorkspaceState.refresh_files(mut s: WorkspaceState) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(s.cwd)? } catch {
+        std.sys.IoError { .. } => {
+            s.files.clear()
+            return
+        }
+    }
+    let dirs: Vec<FileItem> = []
+    let regular: Vec<FileItem> = []
+    for e in entries {
+        if e.hidden || e.name.starts_with(".") {
+            continue
+        }
+        let full = std.path.join_in(std.path.host_flavor(), s.cwd, e.name)
+        if e.kind is .Dir {
+            dirs.push(FileItem { name: e.name.clone(), path: full, is_dir: true })
+        } else if e.kind is .File {
+            regular.push(FileItem { name: e.name.clone(), path: full, is_dir: false })
+        }
+    }
+    let out: Vec<FileItem> = []
+    for d in dirs {
+        out.push(FileItem { name: d.name.clone(), path: d.path.clone(), is_dir: true })
+    }
+    for f in regular {
+        out.push(FileItem { name: f.name.clone(), path: f.path.clone(), is_dir: false })
+    }
+    s.files = move out
+}
+
+pub fn WorkspaceState.save_active(mut s: WorkspaceState) -> bool needs { std.sys.Fs } {
+    if s.tabs.is_empty() { return false }
+    let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+    if s.tabs[idx].ed.path is .Some(p) {
+        let path = p.clone()
+        let ok = s.tabs[idx].ed.save_to(path)
+        let msg = s.tabs[idx].ed.status.clone()
+        s.set_notice(move msg, !ok)
+        ok
+    } else {
+        false
+    }
+}
+
+pub fn WorkspaceState.save_active_to(mut s: WorkspaceState, path: str) -> bool needs { std.sys.Fs } {
+    if s.tabs.is_empty() { return false }
+    let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+    let ok = s.tabs[idx].ed.save_to(path)
+    let msg = s.tabs[idx].ed.status.clone()
+    s.set_notice(move msg, !ok)
+    if ok {
+        let parent = try { std.path.parent_in(std.path.host_flavor(), path)? } catch {
+            std.NotFound { .. } => ""
+        }
+        if !parent.is_empty() {
+            s.cwd = parent
+            s.refresh_files()
+        }
+    }
+    ok
+}
+
+pub fn WorkspaceState.jump_to_line(mut s: WorkspaceState, line_zero_based: u64) {
+    if s.tabs.is_empty() { return }
+    let idx = std.num.min(s.active_idx, s.tabs.len() - 1)
+    s.tabs[idx].ed.goto_line(line_zero_based + 1)
+    s.tabs[idx].ed.scroll_y = if line_zero_based > 3 { line_zero_based - 3 } else { 0 }
+    s.preview_scroll_line = line_zero_based
+    s.editor_focused = true
+    s.set_notice("Jumped to line ${line_zero_based + 1}", false)
+}

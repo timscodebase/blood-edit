@@ -1,0 +1,947 @@
+namespace blood_edit
+
+/// A reversible snapshot of buffer text and cursor state for undo/redo.
+pub struct Snapshot {
+    pub text: str
+    pub cursor: Pos
+    pub anchor: Option<Pos>
+}
+
+/// Active search match (0-based line, start/end UTF-8 byte columns on that line).
+@derive(Copy, Eq)
+pub struct SearchMatch {
+    pub line: u64
+    pub start_col: u64
+    pub end_col: u64
+}
+
+/// Interactive prompt mode for bottom command/search bar.
+@derive(Copy, Eq)
+pub enum Mode {
+    Normal
+    Find
+    ReplaceQuery
+    ReplaceWith
+    GotoLine
+    OpenFile
+    SaveAs
+    Command
+}
+
+/// Full text editor state: buffer, selection, undo/redo, clipboard, search, bookmarks, file metadata.
+pub struct Editor {
+    pub buf: Buffer
+    pub cursor: Pos
+    pub anchor: Option<Pos>
+    pub path: Option<str>
+    pub dirty: bool
+    pub status: str
+    pub status_is_error: bool
+    pub clipboard: str
+    pub undo_stack: Vec<Snapshot>
+    pub redo_stack: Vec<Snapshot>
+    pub max_history: u64
+    pub scroll_y: u64
+    pub scroll_x: u64
+    pub show_line_numbers: bool
+    pub auto_indent: bool
+    pub syntax_highlight: bool
+    pub tab_width: u64
+    pub mode: Mode
+    pub prompt_text: str
+    pub last_query: str
+    pub replace_query: str
+    pub matches: Vec<SearchMatch>
+    pub active_match: Option<u64>
+    pub bookmarks: Vec<u64>
+    pub quit_pending: bool
+}
+
+pub fn Editor.empty() -> Editor {
+    Editor {
+        buf: Buffer.empty(),
+        cursor: Pos.zero(),
+        anchor: .None,
+        path: .None,
+        dirty: false,
+        status: "Ready  |  Ctrl+S Save  Ctrl+F Find  Ctrl+G Goto  Ctrl+P Cmd  Ctrl+Q Quit",
+        status_is_error: false,
+        clipboard: "",
+        undo_stack: [],
+        redo_stack: [],
+        max_history: 100,
+        scroll_y: 0,
+        scroll_x: 0,
+        show_line_numbers: true,
+        auto_indent: true,
+        syntax_highlight: true,
+        tab_width: 4,
+        mode: .Normal,
+        prompt_text: "",
+        last_query: "",
+        replace_query: "",
+        matches: [],
+        active_match: .None,
+        bookmarks: [],
+        quit_pending: false,
+    }
+}
+
+pub fn Editor.from_text(text: str, path: Option<str>) -> Editor {
+    let ed = Editor.empty()
+    ed.buf = Buffer.from_text(text)
+    ed.path = path.clone()
+    ed.status = "Loaded"
+    ed
+}
+
+pub fn Editor.display_name(ed: Editor) -> str {
+    if ed.path is .Some(p) {
+        p.clone()
+    } else {
+        "[untitled]"
+    }
+}
+
+pub fn Editor.set_status(mut ed: Editor, move msg: str) {
+    ed.status = move msg
+    ed.status_is_error = false
+}
+
+pub fn Editor.set_error(mut ed: Editor, move msg: str) {
+    ed.status = move msg
+    ed.status_is_error = true
+}
+
+pub fn Editor.snapshot(ed: Editor) -> Snapshot {
+    Snapshot {
+        text: ed.buf.to_text(),
+        cursor: ed.cursor,
+        anchor: ed.anchor,
+    }
+}
+
+pub fn Editor.record_undo(mut ed: Editor) {
+    let snap = ed.snapshot()
+    ed.undo_stack.push(move snap)
+    if ed.undo_stack.len() > ed.max_history {
+        let kept: Vec<Snapshot> = []
+        let start = ed.undo_stack.len() - ed.max_history
+        for i in start..ed.undo_stack.len() {
+            let s = ed.undo_stack[i].clone()
+            kept.push(move s)
+        }
+        ed.undo_stack = move kept
+    }
+    ed.redo_stack.clear()
+}
+
+pub fn Editor.undo(mut ed: Editor) -> bool {
+    if ed.undo_stack.is_empty() {
+        ed.set_status("Nothing to undo")
+        return false
+    }
+    let current = ed.snapshot()
+    let prev = try { ed.undo_stack.pop()? } catch { std.NotFound { .. } => return false }
+    ed.redo_stack.push(move current)
+    ed.buf = Buffer.from_text(prev.text)
+    ed.cursor = ed.buf.clamp_pos(prev.cursor)
+    ed.anchor = prev.anchor
+    ed.dirty = true
+    ed.quit_pending = false
+    ed.refresh_search()
+    ed.set_status("Undone")
+    true
+}
+
+pub fn Editor.redo(mut ed: Editor) -> bool {
+    if ed.redo_stack.is_empty() {
+        ed.set_status("Nothing to redo")
+        return false
+    }
+    let current = ed.snapshot()
+    let next = try { ed.redo_stack.pop()? } catch { std.NotFound { .. } => return false }
+    ed.undo_stack.push(move current)
+    ed.buf = Buffer.from_text(next.text)
+    ed.cursor = ed.buf.clamp_pos(next.cursor)
+    ed.anchor = next.anchor
+    ed.dirty = true
+    ed.quit_pending = false
+    ed.refresh_search()
+    ed.set_status("Redone")
+    true
+}
+
+pub fn Editor.selection_range(ed: Editor) -> Option<(Pos, Pos)> {
+    if ed.anchor is .Some(a) {
+        let start = pos_min(a, ed.cursor)
+        let end = pos_max(a, ed.cursor)
+        if start != end {
+            return .Some((start, end))
+        }
+    }
+    .None
+}
+
+pub fn Editor.selected_text(ed: Editor) -> str {
+    if ed.selection_range() is .Some((a, b)) {
+        ed.buf.slice_text(a, b)
+    } else {
+        ""
+    }
+}
+
+pub fn Editor.delete_selection_inner(mut ed: Editor) -> bool {
+    if ed.selection_range() is .Some((a, b)) {
+        ed.cursor = ed.buf.delete_range(a, b)
+        ed.anchor = .None
+        return true
+    }
+    ed.anchor = .None
+    false
+}
+
+pub fn Editor.select_all(mut ed: Editor) {
+    let last_line = if ed.buf.line_count() == 0 { 0 } else { ed.buf.line_count() - 1 }
+    let last_col = ed.buf.line_len(last_line)
+    ed.anchor = .Some(Pos.zero())
+    ed.cursor = Pos { line: last_line, col: last_col }
+    ed.set_status("Selected all")
+}
+
+pub fn Editor.clear_selection(mut ed: Editor) {
+    ed.anchor = .None
+}
+
+pub fn Editor.copy_selection(mut ed: Editor) -> bool {
+    let sel = ed.selected_text()
+    if !sel.is_empty() {
+        ed.clipboard = move sel
+        ed.set_status("Copied selection")
+        return true
+    }
+    // Bonus: if no selection, copy the current line
+    let line = ed.buf.line_at(ed.cursor.line)
+    ed.clipboard = "$line\n"
+    ed.set_status("Copied line")
+    true
+}
+
+pub fn Editor.cut(mut ed: Editor) -> bool {
+    if ed.selection_range() is .Some((a, b)) {
+        ed.record_undo()
+        ed.clipboard = ed.buf.slice_text(a, b)
+        ed.cursor = ed.buf.delete_range(a, b)
+        ed.anchor = .None
+        ed.dirty = true
+        ed.quit_pending = false
+        ed.refresh_search()
+        ed.set_status("Cut selection")
+        return true
+    }
+    // Bonus: cut whole line when no selection
+    ed.record_undo()
+    let ln = ed.cursor.line
+    let line = ed.buf.line_at(ln)
+    ed.clipboard = "$line\n"
+    if ed.buf.line_count() == 1 {
+        ed.buf.set_line(0, "")
+        ed.cursor = Pos.zero()
+    } else if ln + 1 < ed.buf.line_count() {
+        let _ = ed.buf.delete_range(Pos { line: ln, col: 0 }, Pos { line: ln + 1, col: 0 })
+        ed.cursor = ed.buf.clamp_pos(Pos { line: ln, col: 0 })
+    } else {
+        let prev_len = ed.buf.line_len(ln - 1)
+        let _ = ed.buf.delete_range(Pos { line: ln - 1, col: prev_len }, Pos { line: ln, col: line.len() })
+        ed.cursor = Pos { line: ln - 1, col: prev_len }
+    }
+    ed.dirty = true
+    ed.quit_pending = false
+    ed.refresh_search()
+    ed.set_status("Cut line")
+    true
+}
+
+pub fn Editor.paste(mut ed: Editor) -> bool {
+    if ed.clipboard.is_empty() {
+        ed.set_status("Clipboard is empty")
+        return false
+    }
+    ed.record_undo()
+    let _ = ed.delete_selection_inner()
+    let clip = ed.clipboard.clone()
+    ed.cursor = ed.buf.insert_text(ed.cursor, clip)
+    ed.dirty = true
+    ed.quit_pending = false
+    ed.refresh_search()
+    ed.set_status("Pasted")
+    true
+}
+
+/// Insert text at cursor (replacing any active selection).
+pub fn Editor.insert(mut ed: Editor, text: str) {
+    if text.is_empty() { return }
+    ed.record_undo()
+    let _ = ed.delete_selection_inner()
+    ed.cursor = ed.buf.insert_text(ed.cursor, text)
+    ed.dirty = true
+    ed.quit_pending = false
+    ed.refresh_search()
+}
+
+/// Insert a newline at cursor, optionally matching leading indentation of the current line.
+pub fn Editor.insert_newline(mut ed: Editor) {
+    ed.record_undo()
+    let _ = ed.delete_selection_inner()
+    let line = ed.buf.line_at(ed.cursor.line)
+    let indent = if ed.auto_indent { leading_indent(line) } else { "" }
+    let ins = "\n$indent"
+    ed.cursor = ed.buf.insert_text(ed.cursor, ins)
+    ed.dirty = true
+    ed.quit_pending = false
+    ed.refresh_search()
+}
+
+/// Insert spaces equal to `tab_width`.
+pub fn Editor.insert_tab(mut ed: Editor) {
+    let b = std.bytes.Bytes.new()
+    for _i in 0..ed.tab_width {
+        b.push_byte(32u8)
+    }
+    let spaces = b.to_str() ?? "    "
+    ed.insert(spaces)
+}
+
+/// Delete selection or single UTF-8 char before cursor.
+pub fn Editor.backspace(mut ed: Editor) {
+    if ed.selection_range().is_some() {
+        ed.record_undo()
+        let _ = ed.delete_selection_inner()
+        ed.dirty = true
+        ed.quit_pending = false
+        ed.refresh_search()
+        return
+    }
+    if ed.cursor.line == 0 && ed.cursor.col == 0 {
+        return
+    }
+    ed.record_undo()
+    if ed.cursor.col > 0 {
+        let line = ed.buf.line_at(ed.cursor.line)
+        let prev = prev_char_col(line, ed.cursor.col)
+        ed.cursor = ed.buf.delete_range(Pos { line: ed.cursor.line, col: prev }, ed.cursor)
+    } else {
+        let prev_line = ed.cursor.line - 1
+        let prev_len = ed.buf.line_len(prev_line)
+        ed.cursor = ed.buf.delete_range(Pos { line: prev_line, col: prev_len }, ed.cursor)
+    }
+    ed.dirty = true
+    ed.quit_pending = false
+    ed.refresh_search()
+}
+
+/// Delete selection or single UTF-8 char at cursor.
+pub fn Editor.delete_forward(mut ed: Editor) {
+    if ed.selection_range().is_some() {
+        ed.record_undo()
+        let _ = ed.delete_selection_inner()
+        ed.dirty = true
+        ed.quit_pending = false
+        ed.refresh_search()
+        return
+    }
+    let line = ed.buf.line_at(ed.cursor.line)
+    if ed.cursor.col < line.len() {
+        ed.record_undo()
+        let next = next_char_col(line, ed.cursor.col)
+        ed.cursor = ed.buf.delete_range(ed.cursor, Pos { line: ed.cursor.line, col: next })
+        ed.dirty = true
+        ed.quit_pending = false
+        ed.refresh_search()
+    } else if ed.cursor.line + 1 < ed.buf.line_count() {
+        ed.record_undo()
+        ed.cursor = ed.buf.delete_range(ed.cursor, Pos { line: ed.cursor.line + 1, col: 0 })
+        ed.dirty = true
+        ed.quit_pending = false
+        ed.refresh_search()
+    }
+}
+
+/// Internal helper to update anchor for shift-selection movement.
+fn Editor.prepare_move(mut ed: Editor, select: bool) {
+    if select {
+        if ed.anchor.is_none() {
+            ed.anchor = .Some(ed.cursor)
+        }
+    } else {
+        ed.anchor = .None
+    }
+}
+
+pub fn Editor.move_left(mut ed: Editor, select: bool) {
+    ed.prepare_move(select)
+    if ed.cursor.col > 0 {
+        let line = ed.buf.line_at(ed.cursor.line)
+        ed.cursor = Pos { line: ed.cursor.line, col: prev_char_col(line, ed.cursor.col) }
+    } else if ed.cursor.line > 0 {
+        let prev = ed.cursor.line - 1
+        ed.cursor = Pos { line: prev, col: ed.buf.line_len(prev) }
+    }
+}
+
+pub fn Editor.move_right(mut ed: Editor, select: bool) {
+    ed.prepare_move(select)
+    let line = ed.buf.line_at(ed.cursor.line)
+    if ed.cursor.col < line.len() {
+        ed.cursor = Pos { line: ed.cursor.line, col: next_char_col(line, ed.cursor.col) }
+    } else if ed.cursor.line + 1 < ed.buf.line_count() {
+        ed.cursor = Pos { line: ed.cursor.line + 1, col: 0 }
+    }
+}
+
+pub fn Editor.move_word_left(mut ed: Editor, select: bool) {
+    ed.prepare_move(select)
+    if ed.cursor.col == 0 {
+        if ed.cursor.line > 0 {
+            let prev = ed.cursor.line - 1
+            ed.cursor = Pos { line: prev, col: ed.buf.line_len(prev) }
+        }
+        return
+    }
+    let line = ed.buf.line_at(ed.cursor.line)
+    let i = ed.cursor.col
+    loop {
+        if i == 0 { break }
+        if is_word_byte(line.byte(i - 1)) { break }
+        i = i - 1
+    }
+    loop {
+        if i == 0 { break }
+        if !is_word_byte(line.byte(i - 1)) { break }
+        i = i - 1
+    }
+    ed.cursor = Pos { line: ed.cursor.line, col: line.floor_char_boundary(i) }
+}
+
+pub fn Editor.move_word_right(mut ed: Editor, select: bool) {
+    ed.prepare_move(select)
+    let line = ed.buf.line_at(ed.cursor.line)
+    let n = line.len()
+    if ed.cursor.col >= n {
+        if ed.cursor.line + 1 < ed.buf.line_count() {
+            ed.cursor = Pos { line: ed.cursor.line + 1, col: 0 }
+        }
+        return
+    }
+    let i = ed.cursor.col
+    loop {
+        if i >= n { break }
+        if is_word_byte(line.byte(i)) { break }
+        i = i + 1
+    }
+    loop {
+        if i >= n { break }
+        if !is_word_byte(line.byte(i)) { break }
+        i = i + 1
+    }
+    ed.cursor = Pos { line: ed.cursor.line, col: line.floor_char_boundary(i) }
+}
+
+pub fn Editor.move_up(mut ed: Editor, select: bool) {
+    ed.prepare_move(select)
+    if ed.cursor.line > 0 {
+        ed.cursor = ed.buf.clamp_pos(Pos { line: ed.cursor.line - 1, col: ed.cursor.col })
+    } else {
+        ed.cursor = Pos.zero()
+    }
+}
+
+pub fn Editor.move_down(mut ed: Editor, select: bool) {
+    ed.prepare_move(select)
+    if ed.cursor.line + 1 < ed.buf.line_count() {
+        ed.cursor = ed.buf.clamp_pos(Pos { line: ed.cursor.line + 1, col: ed.cursor.col })
+    } else {
+        let last = ed.buf.line_count() - 1
+        ed.cursor = Pos { line: last, col: ed.buf.line_len(last) }
+    }
+}
+
+pub fn Editor.move_home(mut ed: Editor, select: bool) {
+    ed.prepare_move(select)
+    // Smart Home: toggle between first non-whitespace char and column 0
+    let line = ed.buf.line_at(ed.cursor.line)
+    let indent_len = leading_indent(line).len()
+    if ed.cursor.col == indent_len || indent_len == 0 {
+        ed.cursor = Pos { line: ed.cursor.line, col: 0 }
+    } else {
+        ed.cursor = Pos { line: ed.cursor.line, col: indent_len }
+    }
+}
+
+pub fn Editor.move_end(mut ed: Editor, select: bool) {
+    ed.prepare_move(select)
+    ed.cursor = Pos { line: ed.cursor.line, col: ed.buf.line_len(ed.cursor.line) }
+}
+
+pub fn Editor.page_up(mut ed: Editor, page_lines: u64, select: bool) {
+    ed.prepare_move(select)
+    let target = if ed.cursor.line > page_lines { ed.cursor.line - page_lines } else { 0 }
+    ed.cursor = ed.buf.clamp_pos(Pos { line: target, col: ed.cursor.col })
+}
+
+pub fn Editor.page_down(mut ed: Editor, page_lines: u64, select: bool) {
+    ed.prepare_move(select)
+    let max_line = if ed.buf.line_count() == 0 { 0 } else { ed.buf.line_count() - 1 }
+    let target = std.num.min(ed.cursor.line + page_lines, max_line)
+    ed.cursor = ed.buf.clamp_pos(Pos { line: target, col: ed.cursor.col })
+}
+
+pub fn Editor.goto_line(mut ed: Editor, one_based_line: u64) {
+    let max_line = if ed.buf.line_count() == 0 { 0 } else { ed.buf.line_count() - 1 }
+    let zero_based = if one_based_line == 0 { 0 } else { std.num.min(one_based_line - 1, max_line) }
+    ed.anchor = .None
+    ed.cursor = Pos { line: zero_based, col: 0 }
+    let shown = zero_based + 1
+    ed.set_status("Line $shown")
+}
+
+/// Bonus: Duplicate the current line below itself.
+pub fn Editor.duplicate_line(mut ed: Editor) {
+    ed.record_undo()
+    let ln = ed.cursor.line
+    let line = ed.buf.line_at(ln)
+    let end = Pos { line: ln, col: line.len() }
+    let _ = ed.buf.insert_text(end, "\n$line")
+    ed.cursor = Pos { line: ln + 1, col: ed.cursor.col }
+    ed.dirty = true
+    ed.quit_pending = false
+    ed.refresh_search()
+    ed.set_status("Duplicated line")
+}
+
+/// Bonus: Move current line up.
+pub fn Editor.move_line_up(mut ed: Editor) {
+    if ed.cursor.line == 0 { return }
+    ed.record_undo()
+    let ln = ed.cursor.line
+    let _ = ed.buf.swap_lines(ln, ln - 1)
+    ed.cursor = Pos { line: ln - 1, col: ed.cursor.col }
+    ed.dirty = true
+    ed.quit_pending = false
+    ed.refresh_search()
+    ed.set_status("Moved line up")
+}
+
+/// Bonus: Move current line down.
+pub fn Editor.move_line_down(mut ed: Editor) {
+    if ed.cursor.line + 1 >= ed.buf.line_count() { return }
+    ed.record_undo()
+    let ln = ed.cursor.line
+    let _ = ed.buf.swap_lines(ln, ln + 1)
+    ed.cursor = Pos { line: ln + 1, col: ed.cursor.col }
+    ed.dirty = true
+    ed.quit_pending = false
+    ed.refresh_search()
+    ed.set_status("Moved line down")
+}
+
+/// Bonus: Toggle a bookmark on the current line.
+pub fn Editor.toggle_bookmark(mut ed: Editor) {
+    let ln = ed.cursor.line
+    let kept: Vec<u64> = []
+    let found = false
+    for b in ed.bookmarks {
+        if b == ln {
+            found = true
+        } else {
+            kept.push(b)
+        }
+    }
+    if found {
+        ed.bookmarks = move kept
+        let shown = ln + 1
+        ed.set_status("Removed bookmark at line $shown")
+    } else {
+        kept.push(ln)
+        kept.sort()
+        ed.bookmarks = move kept
+        let shown = ln + 1
+        ed.set_status("Bookmarked line $shown")
+    }
+}
+
+pub fn Editor.is_bookmarked(ed: Editor, line: u64) -> bool {
+    ed.bookmarks.contains(line)
+}
+
+pub fn Editor.next_bookmark(mut ed: Editor) {
+    if ed.bookmarks.is_empty() {
+        ed.set_status("No bookmarks")
+        return
+    }
+    for b in ed.bookmarks {
+        if b > ed.cursor.line {
+            ed.cursor = ed.buf.clamp_pos(Pos { line: b, col: 0 })
+            let shown = b + 1
+            ed.set_status("Bookmark line $shown")
+            return
+        }
+    }
+    let first = ed.bookmarks[0]
+    ed.cursor = ed.buf.clamp_pos(Pos { line: first, col: 0 })
+    let shown = first + 1
+    ed.set_status("Bookmark line $shown (wrapped)")
+}
+
+/// Bonus: Trim trailing whitespace on all lines.
+pub fn Editor.trim_trailing_whitespace(mut ed: Editor) -> u64 {
+    let changed: u64 = 0
+    for i in 0..ed.buf.line_count() {
+        let line = ed.buf.line_at(i)
+        let n = line.len()
+        let end = n
+        loop {
+            if end == 0 { break }
+            let ch = line.byte(end - 1)
+            if ch != 32u8 && ch != 9u8 { break }
+            end = end - 1
+        }
+        if end < n {
+            if changed == 0 {
+                ed.record_undo()
+            }
+            let trimmed = owned_slice(line, 0, end)
+            ed.buf.set_line(i, move trimmed)
+            changed = changed + 1
+        }
+    }
+    if changed > 0 {
+        ed.cursor = ed.buf.clamp_pos(ed.cursor)
+        ed.dirty = true
+        ed.quit_pending = false
+        ed.refresh_search()
+        ed.set_status("Trimmed trailing whitespace on $changed line(s)")
+    } else {
+        ed.set_status("No trailing whitespace")
+    }
+    changed
+}
+
+/// Recompute all search matches for `ed.last_query`.
+pub fn Editor.refresh_search(mut ed: Editor) {
+    ed.matches.clear()
+    ed.active_match = .None
+    if ed.last_query.is_empty() {
+        return
+    }
+    let q = ed.last_query.clone()
+    let qlen = q.len()
+    for i in 0..ed.buf.line_count() {
+        let line = ed.buf.line_at(i)
+        let from: u64 = 0
+        loop {
+            if from >= line.len() { break }
+            let idx = try { line.find_from(q, from)? } catch { std.NotFound { .. } => break }
+            ed.matches.push(SearchMatch { line: i, start_col: idx, end_col: idx + qlen })
+            from = idx + std.num.max(qlen, 1)
+        }
+    }
+}
+
+/// Find all occurrences of `query` and jump to the first match at or after cursor.
+pub fn Editor.find(mut ed: Editor, query: str) -> u64 {
+    ed.last_query = query.clone()
+    ed.refresh_search()
+    if ed.matches.is_empty() {
+        if !query.is_empty() {
+            ed.set_status("No matches for '$query'")
+        }
+        return 0
+    }
+    let chosen: u64 = 0
+    for i in 0..ed.matches.len() {
+        let m = ed.matches[i]
+        let mp = Pos { line: m.line, col: m.start_col }
+        if !pos_lt(mp, ed.cursor) {
+            chosen = i
+            break
+        }
+    }
+    ed.jump_to_match(chosen)
+    ed.matches.len()
+}
+
+pub fn Editor.jump_to_match(mut ed: Editor, index: u64) {
+    if index >= ed.matches.len() { return }
+    let m = ed.matches[index]
+    ed.active_match = .Some(index)
+    ed.anchor = .Some(Pos { line: m.line, col: m.start_col })
+    ed.cursor = Pos { line: m.line, col: m.end_col }
+    let shown = index + 1
+    let total = ed.matches.len()
+    ed.set_status("Match $shown of $total")
+}
+
+pub fn Editor.find_next(mut ed: Editor) -> bool {
+    if ed.matches.is_empty() {
+        if !ed.last_query.is_empty() {
+            ed.refresh_search()
+        }
+        if ed.matches.is_empty() {
+            ed.set_status("No search matches")
+            return false
+        }
+    }
+    let next = if ed.active_match is .Some(i) {
+        (i + 1) % ed.matches.len()
+    } else {
+        0
+    }
+    ed.jump_to_match(next)
+    true
+}
+
+pub fn Editor.find_prev(mut ed: Editor) -> bool {
+    if ed.matches.is_empty() {
+        if ed.last_query.is_empty() {
+            ed.set_status("No search matches")
+            return false
+        }
+        ed.refresh_search()
+        if ed.matches.is_empty() {
+            ed.set_status("No search matches")
+            return false
+        }
+    }
+    let prev = if ed.active_match is .Some(i) {
+        if i == 0 { ed.matches.len() - 1 } else { i - 1 }
+    } else {
+        ed.matches.len() - 1
+    }
+    ed.jump_to_match(prev)
+    true
+}
+
+/// Replace all occurrences of `query` with `replacement`. Returns the number of replacements.
+pub fn Editor.replace_all(mut ed: Editor, query: str, replacement: str) -> u64 {
+    if query.is_empty() {
+        ed.set_status("Empty search query")
+        return 0
+    }
+    let count: u64 = 0
+    let new_lines: Vec<str> = []
+    for i in 0..ed.buf.line_count() {
+        let line = ed.buf.line_at(i)
+        let from: u64 = 0
+        let line_hits: u64 = 0
+        loop {
+            if from >= line.len() { break }
+            let idx = try { line.find_from(query, from)? } catch { std.NotFound { .. } => break }
+            line_hits = line_hits + 1
+            from = idx + query.len()
+        }
+        if line_hits > 0 {
+            count = count + line_hits
+            new_lines.push(line.replace(query, replacement))
+        } else {
+            new_lines.push(move line)
+        }
+    }
+    if count > 0 {
+        ed.record_undo()
+        ed.buf = Buffer { lines: move new_lines }
+        ed.cursor = ed.buf.clamp_pos(ed.cursor)
+        ed.anchor = .None
+        ed.dirty = true
+        ed.quit_pending = false
+        ed.last_query = query.clone()
+        ed.refresh_search()
+        ed.set_status("Replaced $count occurrence(s)")
+    } else {
+        ed.set_status("No matches for '$query'")
+    }
+    count
+}
+
+/// Ensure cursor is visible within a viewport of `view_rows` x `view_cols`.
+pub fn Editor.ensure_cursor_visible(mut ed: Editor, view_rows: u64, view_cols: u64) {
+    let rows = std.num.max(view_rows, 1)
+    let cols = std.num.max(view_cols, 1)
+    if ed.cursor.line < ed.scroll_y {
+        ed.scroll_y = ed.cursor.line
+    } else if ed.cursor.line >= ed.scroll_y + rows {
+        ed.scroll_y = ed.cursor.line - rows + 1
+    }
+    if ed.cursor.col < ed.scroll_x {
+        ed.scroll_x = ed.cursor.col
+    } else if ed.cursor.col >= ed.scroll_x + cols {
+        ed.scroll_x = ed.cursor.col - cols + 1
+    }
+}
+
+/// Open a file from disk into the editor buffer.
+pub fn Editor.open_file(mut ed: Editor, path: str) -> bool needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            ed.set_error("Failed to open '$path'")
+            return false
+        }
+        std.Malformed { .. } => {
+            ed.set_error("File is not valid UTF-8: '$path'")
+            return false
+        }
+    }
+    ed.buf = Buffer.from_text(text)
+    ed.path = .Some(path.clone())
+    ed.cursor = Pos.zero()
+    ed.anchor = .None
+    ed.dirty = false
+    ed.quit_pending = false
+    ed.undo_stack.clear()
+    ed.redo_stack.clear()
+    ed.bookmarks.clear()
+    ed.scroll_y = 0
+    ed.scroll_x = 0
+    ed.refresh_search()
+    let lines = ed.buf.line_count()
+    ed.set_status("Opened '$path' ($lines lines)")
+    true
+}
+
+/// Save the editor buffer to `path` (or `ed.path` if none specified).
+pub fn Editor.save_to(mut ed: Editor, path: str) -> bool needs { std.sys.Fs } {
+    let text = ed.buf.to_text()
+    let ok = try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok {
+        ed.path = .Some(path.clone())
+        ed.dirty = false
+        ed.quit_pending = false
+        let lines = ed.buf.line_count()
+        ed.set_status("Saved '$path' ($lines lines)")
+        true
+    } else {
+        ed.set_error("Failed to save '$path'")
+        false
+    }
+}
+
+pub fn Editor.save(mut ed: Editor) -> bool needs { std.sys.Fs } {
+    if ed.path is .Some(p) {
+        let path = p.clone()
+        ed.save_to(path)
+    } else {
+        ed.mode = .SaveAs
+        ed.prompt_text = ""
+        ed.set_status("Enter filename to save:")
+        false
+    }
+}
+
+/// Execute a command palette command (e.g. "trim", "stats", "numbers", "wrap", "syntax", "indent", "bookmark", "goto 42", "open foo.txt", "save foo.txt").
+pub fn Editor.run_command(mut ed: Editor, raw: str) -> bool needs { std.sys.Fs } {
+    let cmd = raw.trim()
+    if cmd.is_empty() {
+        ed.set_status("Empty command")
+        return false
+    }
+    if cmd == "stats" || cmd == "wc" {
+        let st = ed.buf.stats()
+        ed.set_status("${st.lines} lines, ${st.words} words, ${st.chars} chars, ${st.bytes} bytes")
+        return true
+    }
+    if cmd == "trim" {
+        let _ = ed.trim_trailing_whitespace()
+        return true
+    }
+    if cmd == "numbers" || cmd == "ln" {
+        ed.show_line_numbers = !ed.show_line_numbers
+        let state = if ed.show_line_numbers { "on" } else { "off" }
+        ed.set_status("Line numbers: $state")
+        return true
+    }
+    if cmd == "syntax" || cmd == "hl" {
+        ed.syntax_highlight = !ed.syntax_highlight
+        let state = if ed.syntax_highlight { "on" } else { "off" }
+        ed.set_status("Syntax highlighting: $state")
+        return true
+    }
+    if cmd == "indent" {
+        ed.auto_indent = !ed.auto_indent
+        let state = if ed.auto_indent { "on" } else { "off" }
+        ed.set_status("Auto-indent: $state")
+        return true
+    }
+    if cmd == "bookmark" || cmd == "bm" {
+        ed.toggle_bookmark()
+        return true
+    }
+    if cmd == "bm next" {
+        ed.next_bookmark()
+        return true
+    }
+    if cmd == "dup" {
+        ed.duplicate_line()
+        return true
+    }
+    if cmd == "upper" {
+        return ed.transform_selection_ascii_case(true)
+    }
+    if cmd == "lower" {
+        return ed.transform_selection_ascii_case(false)
+    }
+    if cmd == "help" {
+        ed.set_status("Commands: stats | trim | ln | hl | indent | bm | dup | upper | lower | goto N | open P | save P")
+        return true
+    }
+    if cmd.starts_with("goto ") {
+        let arg = owned_slice(cmd, 5, cmd.len()).trim()
+        let n = try { std.num.parse_u64(arg)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => {
+                ed.set_error("Invalid line number: '$arg'")
+                return false
+            }
+        }
+        ed.goto_line(n)
+        return true
+    }
+    if cmd.starts_with("open ") {
+        let p = owned_slice(cmd, 5, cmd.len()).trim()
+        return ed.open_file(p)
+    }
+    if cmd.starts_with("save ") {
+        let p = owned_slice(cmd, 5, cmd.len()).trim()
+        return ed.save_to(p)
+    }
+    ed.set_error("Unknown command: '$cmd' (try 'help')")
+    false
+}
+
+/// Bonus: Transform selected text (or current word/line) to ASCII uppercase or lowercase.
+pub fn Editor.transform_selection_ascii_case(mut ed: Editor, to_upper: bool) -> bool {
+    let sel = ed.selected_text()
+    if sel.is_empty() {
+        ed.set_status("Select text first to change case")
+        return false
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..sel.len() {
+        let b = sel.byte(i)
+        if to_upper && b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else if !to_upper && b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let transformed = out.to_str() ?? sel
+    ed.insert(transformed)
+    let label = if to_upper { "uppercased" } else { "lowercased" }
+    ed.set_status("Selection $label")
+    true
+}
